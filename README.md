@@ -94,8 +94,10 @@ Then install and update just like any other Arch package:
 
 ```bash
 sudo pacman -Sy copyzer
-# Future updates happen automatically with:
-sudo pacman -Syu   # or: yay -Syu
+# Future updates:
+omarchy update                              # Omarchy (full system + copyzer)
+sudo pacman -Syu                            # Arch Linux (or: yay -Syu)
+sudo pacman -Syy && sudo pacman -S copyzer  # Update copyzer alone
 ```
 
 *(You can also build locally from source with `cd pkgbuild && makepkg -si`.)*

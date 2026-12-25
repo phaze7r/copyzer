@@ -25,7 +25,7 @@ EOF
   fi
 
   $SUDO pacman -Sy --noconfirm copyzer
-  echo "Installed copyzer via pacman! Future updates will install automatically with 'sudo pacman -Syu' or 'yay -Syu'."
+  echo "Installed copyzer via pacman! Future updates: 'omarchy update' (Omarchy), 'sudo pacman -Syu' (Arch), or 'sudo pacman -Syy && sudo pacman -S copyzer'."
   exit 0
 fi
 

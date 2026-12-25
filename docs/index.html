@@ -290,7 +290,7 @@
         <div class="os-panel-info">
           <h3>Arch Linux &amp; Omarchy Pacman repository</h3>
           <p>
-            Add the GitHub-hosted <code>[copyzer]</code> repository once. Pacman installs the binary, desktop launcher, and USB-A / hub power rules, and keeps Copyzer updated whenever you run <code>sudo pacman -Syu</code>.
+            Add the GitHub-hosted <code>[copyzer]</code> repository once. Pacman installs the binary, desktop launcher, and USB-A / hub power rules, and keeps Copyzer updated via <code>omarchy update</code> (Omarchy), <code>sudo pacman -Syu</code> (Arch Linux), or <code>sudo pacman -Syy &amp;&amp; sudo pacman -S copyzer</code> for Copyzer alone.
           </p>
           <div class="os-panel-links">
             <a class="btn btn-cta" href="https://github.com/phaze7r/copyzer/releases/download/v0.3.1/copyzer-0.3.1-1-x86_64.pkg.tar.zst">Download .pkg.tar.zst</a>
@@ -311,7 +311,18 @@ SigLevel = Optional TrustAll
 Server = https://github.com/phaze7r/copyzer/releases/latest/download
 EOF
 
-sudo pacman -Syu copyzer</code></pre>
+sudo pacman -Sy copyzer</code></pre>
+          </div>
+          <div class="cmd-card">
+            <div class="cmd-card-bar">
+              <span>Update Copyzer to the latest release</span>
+              <button class="copy-btn" type="button" data-copy="cmd-arch-update">Copy command</button>
+            </div>
+            <pre class="cmd-card-pre"><code id="cmd-arch-update"># Omarchy (recommended)
+omarchy update
+
+# Update Copyzer alone (Omarchy &amp; Arch)
+sudo pacman -Syy &amp;&amp; sudo pacman -S copyzer</code></pre>
           </div>
         </div>
       </div>
