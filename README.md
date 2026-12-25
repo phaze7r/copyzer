@@ -188,6 +188,7 @@ Contributions, bug reports, and hardware test reports are very welcome!
      cargo clippy --all-targets -- -D warnings
      ```
   3. Open a Pull Request describing your changes.
+- **Cutting a release (maintainers):** Push the `vX.Y.Z` tag and let the `Release` workflow create the release automatically — then rename it with `gh release edit vX.Y.Z --title "vX.Y.Z — ..."` (or pass `--draft` to `gh release create` until all jobs finish). Publishing an empty release early points `releases/latest` at a tag before `copyzer.db` is uploaded, causing temporary `404` errors for Arch/Pacman users.
 
 ## Website & Branding
 
