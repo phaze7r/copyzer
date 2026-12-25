@@ -135,9 +135,24 @@ fn resolve_mount(mount_dir: Option<PathBuf>) -> Result<MountGuard> {
 
 fn run_doctor(json: bool) -> Result<()> {
     let report = device::doctor_report();
+    let update = crate::update::check_for_update_fresh();
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "update": update,
+            "tools": report.tools,
+            "status": report.status,
+            "usb_a_fastcharge_warning": report.usb_a_fastcharge_warning,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
+    }
+
+    println!("Version:");
+    println!("  current: v{}", env!("CARGO_PKG_VERSION"));
+    if let Some(upd) = &update {
+        println!("  update available: v{}", upd.latest_version);
+        println!("  run: {}", upd.update_command);
     }
 
     println!("Tools:");
