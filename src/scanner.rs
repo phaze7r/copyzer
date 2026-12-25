@@ -9,6 +9,15 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "heic", "heif", "jpg", "jpeg", "png", "dng", "raw", "mov", "mp4", "m4v", "aae", "gif",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaItem {
     pub path: PathBuf,
@@ -159,11 +168,96 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn is_media_file(path: &Path) -> bool {
+pub fn scan_local_dir(dir: &Path) -> anyhow::Result<Vec<LocalEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            entries.push(LocalEntry {
+                path,
+                name,
+                is_dir: true,
+                size: 0,
+                kind: "Folder".to_string(),
+            });
+        } else if meta.is_file() && is_media_file(&path) {
+            let kind = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_uppercase())
+                .unwrap_or_else(|| "FILE".to_string());
+            entries.push(LocalEntry {
+                path,
+                name,
+                is_dir: false,
+                size: meta.len(),
+                kind,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    Ok(entries)
+}
+
+pub fn collect_local_media_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for path in paths {
+        if path.is_file() {
+            if is_media_file(path) && seen.insert(path.clone()) {
+                out.push(path.clone());
+            }
+        } else if path.is_dir() {
+            let walker = WalkDir::new(path)
+                .follow_links(false)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || !entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with('.'))
+                });
+            for entry in walker.flatten() {
+                if entry.file_type().is_file() && is_media_file(entry.path()) {
+                    let p = entry.path().to_path_buf();
+                    if seen.insert(p.clone()) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn is_media_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+pub fn is_media_filename(filename: &str) -> bool {
+    is_media_file(Path::new(filename))
 }
 
 fn extract_dcim_folder(dcim_dir: &Path, file_path: &Path) -> String {
@@ -276,5 +370,44 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    #[test]
+    fn scan_local_dir_filters_and_sorts_folders_first() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("zebra")).unwrap();
+        fs::create_dir_all(root.join("Alpha")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::write(root.join("b.jpg"), b"123").unwrap();
+        fs::write(root.join("a.HEIC"), b"12345").unwrap();
+        fs::write(root.join("notes.txt"), b"skip").unwrap();
+        fs::write(root.join(".secret.jpg"), b"skip").unwrap();
+
+        let entries = scan_local_dir(root).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha", "zebra", "a.HEIC", "b.jpg"]);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].kind, "Folder");
+        assert!(!entries[2].is_dir);
+        assert_eq!(entries[2].kind, "HEIC");
+        assert_eq!(entries[2].size, 5);
+    }
+
+    #[test]
+    fn collect_local_media_files_expands_dirs_and_dedups() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let sub = root.join("trip");
+        fs::create_dir_all(sub.join(".trash")).unwrap();
+        let p1 = sub.join("IMG_1.JPG");
+        let p2 = sub.join("VID_2.mov");
+        fs::write(&p1, b"1").unwrap();
+        fs::write(&p2, b"2").unwrap();
+        fs::write(sub.join("readme.md"), b"skip").unwrap();
+        fs::write(sub.join(".trash/ignored.jpg"), b"skip").unwrap();
+
+        let files = collect_local_media_files(&[sub.clone(), p1.clone()]);
+        assert_eq!(files, vec![p1, p2]);
     }
 }

@@ -2,17 +2,18 @@ pub mod ui;
 
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::widgets::TableState;
 use ratatui::Terminal;
 
 use crate::{albums, copier, device, scanner, theme};
@@ -22,6 +23,7 @@ pub enum Tab {
     YearsMonths,
     Albums,
     DcimFolders,
+    SendToIphone,
 }
 
 impl Tab {
@@ -29,9 +31,25 @@ impl Tab {
         match self {
             Self::YearsMonths => Self::Albums,
             Self::Albums => Self::DcimFolders,
-            Self::DcimFolders => Self::YearsMonths,
+            Self::DcimFolders => Self::SendToIphone,
+            Self::SendToIphone => Self::YearsMonths,
         }
     }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::YearsMonths => Self::SendToIphone,
+            Self::Albums => Self::YearsMonths,
+            Self::DcimFolders => Self::Albums,
+            Self::SendToIphone => Self::DcimFolders,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    CopyFromIphone,
+    SendToIphone,
 }
 
 pub enum CopyEvent {
@@ -45,6 +63,7 @@ pub struct RefreshOutcome {
     pub scan_index: Option<scanner::ScanIndex>,
     pub albums: Vec<scanner::Bucket>,
     pub album_warning: Option<String>,
+    pub shared_apps: Vec<device::SharedApp>,
     pub status_msg: String,
 }
 
@@ -71,9 +90,15 @@ pub struct AppState {
     pub scan_index: Option<scanner::ScanIndex>,
     pub albums: Vec<scanner::Bucket>,
     pub album_warning: Option<String>,
+    pub shared_apps: Vec<device::SharedApp>,
+    pub selected_app_idx: usize,
     pub tab: Tab,
     pub cursor: usize,
+    pub table_state: TableState,
     pub selected_keys: HashSet<(Tab, String)>,
+    pub send_dir: PathBuf,
+    pub send_entries: Vec<scanner::LocalEntry>,
+    pub send_selected: HashSet<PathBuf>,
     pub dest_dir: PathBuf,
     pub editing_dest: bool,
     pub dest_input: String,
@@ -81,16 +106,25 @@ pub struct AppState {
     pub copy_rx: Option<mpsc::Receiver<CopyEvent>>,
     pub refresh_rx: Option<mpsc::Receiver<RefreshEvent>>,
     pub cancel_flag: Arc<AtomicBool>,
+    pub transfer_direction: Option<TransferDirection>,
     pub copy_progress: Option<copier::CopyProgress>,
     pub copy_summary: Option<copier::CopySummary>,
     pub status_msg: String,
     pub anim_tick: usize,
+    had_connected_device: bool,
 }
 
 impl AppState {
     pub fn new(mount_dir: Option<PathBuf>, dest: Option<PathBuf>) -> Self {
-        let dest_dir = dest.unwrap_or_else(default_dest_dir);
-        Self {
+        let dest_dir = dest.unwrap_or_else(copier::default_dest_dir);
+        let send_dir = if dest_dir.is_dir() {
+            dest_dir.clone()
+        } else {
+            dirs::picture_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        let mut app = Self {
             theme: theme::Theme::load_default(),
             device_status: device::DeviceStatus::NoDevice,
             mount_guard: None,
@@ -98,9 +132,15 @@ impl AppState {
             scan_index: None,
             albums: Vec::new(),
             album_warning: None,
+            shared_apps: Vec::new(),
+            selected_app_idx: 0,
             tab: Tab::YearsMonths,
             cursor: 0,
+            table_state: TableState::default(),
             selected_keys: HashSet::new(),
+            send_dir,
+            send_entries: Vec::new(),
+            send_selected: HashSet::new(),
             dest_dir,
             editing_dest: false,
             dest_input: String::new(),
@@ -108,11 +148,15 @@ impl AppState {
             copy_rx: None,
             refresh_rx: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            transfer_direction: None,
             copy_progress: None,
             copy_summary: None,
             status_msg: "Initializing...".to_string(),
             anim_tick: 0,
-        }
+            had_connected_device: false,
+        };
+        app.refresh_send_entries();
+        app
     }
 
     pub fn is_copying(&self) -> bool {
@@ -123,17 +167,72 @@ impl AppState {
         self.refresh_rx.is_some()
     }
 
-    /// Formats `dest_dir` with `~` in place of the user's home directory so local usernames aren't shown on screen.
-    pub fn display_dest(&self) -> String {
+    /// Formats a path with `~` in place of the user's home directory so local usernames aren't shown on screen.
+    pub fn display_path(path: &Path) -> String {
         if let Some(home) = dirs::home_dir() {
-            if let Ok(rel) = self.dest_dir.strip_prefix(&home) {
+            if let Ok(rel) = path.strip_prefix(&home) {
                 if rel.as_os_str().is_empty() {
                     return "~".to_string();
                 }
                 return format!("~/{}", rel.display().to_string().replace('\\', "/"));
             }
         }
-        self.dest_dir.display().to_string()
+        path.display().to_string()
+    }
+
+    pub fn display_dest(&self) -> String {
+        Self::display_path(&self.dest_dir)
+    }
+
+    pub fn display_send_dir(&self) -> String {
+        Self::display_path(&self.send_dir)
+    }
+
+    pub fn active_shared_app(&self) -> Option<&device::SharedApp> {
+        self.shared_apps.get(self.selected_app_idx)
+    }
+
+    pub fn refresh_send_entries(&mut self) {
+        self.send_entries = scanner::scan_local_dir(&self.send_dir).unwrap_or_default();
+        self.clamp_cursor();
+    }
+
+    pub fn selection_summary(&self) -> Option<(usize, usize, u64)> {
+        if self.tab == Tab::SendToIphone {
+            if self.send_selected.is_empty() {
+                return None;
+            }
+            let total_bytes: u64 = self
+                .send_entries
+                .iter()
+                .filter(|e| self.send_selected.contains(&e.path))
+                .map(|e| e.size)
+                .sum();
+            return Some((self.send_selected.len(), self.send_selected.len(), total_bytes));
+        }
+
+        let index = self.scan_index.as_ref()?;
+        let buckets = self.current_buckets();
+        let chosen: Vec<&scanner::Bucket> = buckets
+            .iter()
+            .filter(|row| self.is_selected(self.tab, &row.bucket.key))
+            .map(|row| row.bucket)
+            .collect();
+        if chosen.is_empty() {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut total_bytes = 0u64;
+        for bucket in &chosen {
+            for &idx in &bucket.item_indices {
+                if seen.insert(idx) {
+                    if let Some(item) = index.items.get(idx) {
+                        total_bytes = total_bytes.saturating_add(item.size);
+                    }
+                }
+            }
+        }
+        Some((chosen.len(), seen.len(), total_bytes))
     }
 
     pub fn refresh(&mut self) {
@@ -144,6 +243,8 @@ impl AppState {
         let outcome = execute_refresh(
             self.mount_dir_override.clone(),
             prev_guard,
+            false,
+            false,
             |_| {},
             |_| {},
             |_| {},
@@ -152,13 +253,14 @@ impl AppState {
         self.apply_refresh_outcome(outcome);
     }
 
-    pub fn start_refresh(&mut self) {
+    pub fn start_refresh(&mut self, force_rescan: bool) {
         if self.is_refreshing() || self.is_copying() {
             return;
         }
         self.status_msg = "Detecting iPhone...".to_string();
         let prev_guard = self.mount_guard.take();
         let mount_dir_override = self.mount_dir_override.clone();
+        let notify_connect = !self.had_connected_device;
 
         let (tx, rx) = mpsc::channel();
         self.refresh_rx = Some(rx);
@@ -167,6 +269,8 @@ impl AppState {
             let outcome = execute_refresh(
                 mount_dir_override,
                 prev_guard,
+                force_rescan,
+                notify_connect,
                 |msg| {
                     let _ = tx.send(RefreshEvent::Status(msg));
                 },
@@ -223,11 +327,16 @@ impl AppState {
     }
 
     fn apply_refresh_outcome(&mut self, outcome: RefreshOutcome) {
+        self.had_connected_device = matches!(outcome.device_status, device::DeviceStatus::Connected(_));
         self.device_status = outcome.device_status;
         self.mount_guard = outcome.mount_guard;
         self.scan_index = outcome.scan_index;
         self.albums = outcome.albums;
         self.album_warning = outcome.album_warning;
+        self.shared_apps = outcome.shared_apps;
+        if self.selected_app_idx >= self.shared_apps.len() {
+            self.selected_app_idx = 0;
+        }
         self.status_msg = outcome.status_msg;
         self.clamp_cursor();
     }
@@ -277,6 +386,15 @@ impl AppState {
                         .collect()
                 })
                 .unwrap_or_default(),
+            Tab::SendToIphone => Vec::new(),
+        }
+    }
+
+    pub fn current_list_len(&self) -> usize {
+        if self.tab == Tab::SendToIphone {
+            self.send_entries.len()
+        } else {
+            self.current_buckets().len()
         }
     }
 
@@ -285,15 +403,40 @@ impl AppState {
     }
 
     fn clamp_cursor(&mut self) {
-        let len = self.current_buckets().len();
+        let len = self.current_list_len();
         if len == 0 {
             self.cursor = 0;
-        } else if self.cursor >= len {
-            self.cursor = len - 1;
+            self.table_state.select(None);
+        } else {
+            if self.cursor >= len {
+                self.cursor = len - 1;
+            }
+            self.table_state.select(Some(self.cursor));
+        }
+    }
+
+    fn move_cursor_to(&mut self, target: usize) {
+        let len = self.current_list_len();
+        if len == 0 {
+            self.cursor = 0;
+            self.table_state.select(None);
+        } else {
+            self.cursor = target.min(len - 1);
+            self.table_state.select(Some(self.cursor));
         }
     }
 
     fn toggle_current_selection(&mut self) {
+        if self.tab == Tab::SendToIphone {
+            let Some(entry) = self.send_entries.get(self.cursor) else {
+                return;
+            };
+            let path = entry.path.clone();
+            if !self.send_selected.remove(&path) {
+                self.send_selected.insert(path);
+            }
+            return;
+        }
         let key = self
             .current_buckets()
             .get(self.cursor)
@@ -308,6 +451,23 @@ impl AppState {
     }
 
     fn toggle_select_all(&mut self) {
+        if self.tab == Tab::SendToIphone {
+            if self.send_entries.is_empty() {
+                return;
+            }
+            let all_selected = self
+                .send_entries
+                .iter()
+                .all(|e| self.send_selected.contains(&e.path));
+            if all_selected {
+                self.send_selected.clear();
+            } else {
+                for e in &self.send_entries {
+                    self.send_selected.insert(e.path.clone());
+                }
+            }
+            return;
+        }
         let keys: Vec<String> = self
             .current_buckets()
             .into_iter()
@@ -328,6 +488,41 @@ impl AppState {
             for k in keys {
                 self.selected_keys.insert((self.tab, k));
             }
+        }
+    }
+
+    fn enter_send_dir(&mut self) {
+        let Some(entry) = self.send_entries.get(self.cursor) else {
+            return;
+        };
+        if !entry.is_dir {
+            return;
+        }
+        self.send_dir = entry.path.clone();
+        self.send_selected.clear();
+        self.cursor = 0;
+        self.refresh_send_entries();
+        self.status_msg = format!("Browsing {}", self.display_send_dir());
+    }
+
+    fn leave_send_dir(&mut self) {
+        if let Some(parent) = self.send_dir.parent().map(Path::to_path_buf) {
+            self.send_dir = parent;
+            self.send_selected.clear();
+            self.cursor = 0;
+            self.refresh_send_entries();
+            self.status_msg = format!("Browsing {}", self.display_send_dir());
+        }
+    }
+
+    fn cycle_shared_app(&mut self) {
+        if self.shared_apps.is_empty() {
+            self.status_msg = "No Files-visible apps found on iPhone".to_string();
+            return;
+        }
+        self.selected_app_idx = (self.selected_app_idx + 1) % self.shared_apps.len();
+        if let Some(app) = self.active_shared_app() {
+            self.status_msg = format!("Send target: {} ({})", app.display_name, app.bundle_id);
         }
     }
 
@@ -390,6 +585,10 @@ impl AppState {
         if self.is_copying() {
             return;
         }
+        if self.is_refreshing() {
+            self.status_msg = "Wait for device refresh to finish".to_string();
+            return;
+        }
         let batches = self.collect_selected_batches();
         let total_files: usize = batches.iter().map(|(_, items)| items.len()).sum();
         if total_files == 0 {
@@ -408,6 +607,7 @@ impl AppState {
         let (tx, rx) = mpsc::channel();
 
         self.cancel_flag = cancel;
+        self.transfer_direction = Some(TransferDirection::CopyFromIphone);
         self.copy_summary = None;
         self.copy_progress = Some(copier::CopyProgress {
             current_file: String::new(),
@@ -415,6 +615,7 @@ impl AppState {
             skipped_files: 0,
             total_files,
             copied_bytes: 0,
+            skipped_bytes: 0,
             total_bytes,
             bytes_per_sec: 0,
         });
@@ -422,13 +623,99 @@ impl AppState {
         self.status_msg = format!(
             "Copying {total_files} files ({}) to {}...",
             scanner::format_bytes(total_bytes),
-            dest_dir.display()
+            self.display_dest()
         );
 
         std::thread::spawn(move || {
             let res = copier::copy_bucketed_items(&batches, &dest_dir, &cancel_thread, |progress| {
                 let _ = tx.send(CopyEvent::Progress(progress));
             });
+            let _ = tx.send(CopyEvent::Done(res));
+        });
+    }
+
+    fn start_send(&mut self) {
+        if self.is_copying() {
+            return;
+        }
+        if self.is_refreshing() {
+            self.status_msg = "Wait for device refresh to finish".to_string();
+            return;
+        }
+
+        let (udid, mount_override) = match &self.device_status {
+            device::DeviceStatus::Connected(info) => {
+                if self.mount_dir_override.is_some() {
+                    (None, self.mount_dir_override.clone())
+                } else {
+                    (Some(info.udid.clone()), None)
+                }
+            }
+            _ => {
+                self.status_msg = "Connect & trust an iPhone before sending".to_string();
+                return;
+            }
+        };
+
+        let Some(target_app) = self.active_shared_app().cloned() else {
+            self.status_msg =
+                "No Files-visible apps found (install VLC, Chrome, or Documents on iPhone)"
+                    .to_string();
+            return;
+        };
+
+        let sources: Vec<PathBuf> = if !self.send_selected.is_empty() {
+            self.send_entries
+                .iter()
+                .filter(|e| self.send_selected.contains(&e.path))
+                .map(|e| e.path.clone())
+                .collect()
+        } else if let Some(entry) = self.send_entries.get(self.cursor) {
+            vec![entry.path.clone()]
+        } else {
+            Vec::new()
+        };
+
+        if sources.is_empty() {
+            self.status_msg = "No files or folders selected to send".to_string();
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+
+        self.cancel_flag = cancel;
+        self.transfer_direction = Some(TransferDirection::SendToIphone);
+        self.copy_summary = None;
+        self.copy_progress = Some(copier::CopyProgress {
+            current_file: String::new(),
+            copied_files: 0,
+            skipped_files: 0,
+            total_files: sources.len(),
+            copied_bytes: 0,
+            skipped_bytes: 0,
+            total_bytes: 0,
+            bytes_per_sec: 0,
+        });
+        self.copy_rx = Some(rx);
+        self.status_msg = format!(
+            "Sending to {} → Copyzer...",
+            target_app.display_name
+        );
+
+        std::thread::spawn(move || {
+            let res = copier::send_files_to_iphone(
+                udid.as_deref(),
+                mount_override.as_deref(),
+                Some(&target_app.bundle_id),
+                "Copyzer",
+                &sources,
+                &cancel_thread,
+                |progress| {
+                    let _ = tx.send(CopyEvent::Progress(progress));
+                },
+            );
             let _ = tx.send(CopyEvent::Done(res));
         });
     }
@@ -450,30 +737,64 @@ impl AppState {
         }
 
         if let Some(res) = done_result {
+            let direction = self
+                .transfer_direction
+                .take()
+                .unwrap_or(TransferDirection::CopyFromIphone);
             self.copy_rx = None;
             self.copy_progress = None;
             match res {
                 Ok(summary) => {
-                    self.status_msg = format_copy_summary(&summary);
+                    let is_send = direction == TransferDirection::SendToIphone;
+                    let mut status = format_copy_summary(&summary, is_send);
+                    if is_send && !summary.cancelled {
+                        if let Some(app) = self.active_shared_app() {
+                            status.push_str(&format!(
+                                " — iPhone: Files → On My iPhone → {} → Copyzer",
+                                app.display_name
+                            ));
+                        }
+                    }
+                    self.status_msg = status;
                     if !summary.cancelled {
                         let phone_label = match &self.device_status {
                             device::DeviceStatus::Connected(info) => info.display_label(),
                             _ => "iPhone".to_string(),
                         };
-                        device::notify_desktop(
-                            &format!("Copy Complete — {phone_label}"),
-                            &format!(
-                                "Copied {} files ({}) to {}",
-                                summary.copied_files,
-                                scanner::format_bytes(summary.copied_bytes),
-                                self.display_dest()
-                            ),
-                        );
+                        if is_send {
+                            let app_name = self
+                                .active_shared_app()
+                                .map(|a| a.display_name.as_str())
+                                .unwrap_or("Files");
+                            device::notify_desktop(
+                                &format!("Send Complete — {phone_label}"),
+                                &format!(
+                                    "Sent {} files ({}) to {app_name}/Copyzer",
+                                    summary.copied_files,
+                                    scanner::format_bytes(summary.copied_bytes),
+                                ),
+                            );
+                        } else {
+                            device::notify_desktop(
+                                &format!("Copy Complete — {phone_label}"),
+                                &format!(
+                                    "Copied {} files ({}) to {}",
+                                    summary.copied_files,
+                                    scanner::format_bytes(summary.copied_bytes),
+                                    self.display_dest()
+                                ),
+                            );
+                        }
                     }
                     self.copy_summary = Some(summary);
                 }
                 Err(err) => {
-                    self.status_msg = format!("Copy failed: {err}");
+                    let verb = if direction == TransferDirection::SendToIphone {
+                        "Send"
+                    } else {
+                        "Copy"
+                    };
+                    self.status_msg = format!("{verb} failed: {err}");
                 }
             }
         }
@@ -485,13 +806,42 @@ impl AppState {
             return false;
         }
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.is_copying() {
+                self.cancel_flag.store(true, Ordering::Relaxed);
+                self.status_msg = "Cancelling transfer...".to_string();
+                return false;
+            }
+            return true;
+        }
+
         if self.editing_dest {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+                self.dest_input.clear();
+                return false;
+            }
             match key.code {
                 KeyCode::Enter => {
                     let trimmed = self.dest_input.trim();
                     if !trimmed.is_empty() {
-                        self.dest_dir = expand_tilde(trimmed);
-                        self.status_msg = format!("Destination set to {}", self.display_dest());
+                        let expanded = expand_tilde(trimmed);
+                        if self.tab == Tab::SendToIphone {
+                            if expanded.is_dir() {
+                                self.send_dir = expanded;
+                                self.send_selected.clear();
+                                self.cursor = 0;
+                                self.refresh_send_entries();
+                                self.status_msg =
+                                    format!("Source folder set to {}", self.display_send_dir());
+                            } else {
+                                self.status_msg =
+                                    format!("Folder not found: {}", Self::display_path(&expanded));
+                            }
+                        } else {
+                            self.dest_dir = expanded;
+                            self.status_msg =
+                                format!("Destination set to {}", self.display_dest());
+                        }
                     }
                     self.editing_dest = false;
                 }
@@ -524,7 +874,7 @@ impl AppState {
             KeyCode::Char('q') | KeyCode::Esc => {
                 if self.is_copying() {
                     self.cancel_flag.store(true, Ordering::Relaxed);
-                    self.status_msg = "Cancelling copy...".to_string();
+                    self.status_msg = "Cancelling transfer...".to_string();
                     return false;
                 }
                 return true;
@@ -534,6 +884,10 @@ impl AppState {
             }
             KeyCode::Tab => {
                 self.tab = self.tab.next();
+                self.clamp_cursor();
+            }
+            KeyCode::BackTab => {
+                self.tab = self.tab.prev();
                 self.clamp_cursor();
             }
             KeyCode::Char('1') => {
@@ -548,14 +902,39 @@ impl AppState {
                 self.tab = Tab::DcimFolders;
                 self.clamp_cursor();
             }
+            KeyCode::Char('4') => {
+                self.tab = Tab::SendToIphone;
+                self.clamp_cursor();
+            }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.cursor = self.cursor.saturating_sub(1);
+                self.move_cursor_to(self.cursor.saturating_sub(1));
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let len = self.current_buckets().len();
-                if len > 0 && self.cursor + 1 < len {
-                    self.cursor += 1;
-                }
+                self.move_cursor_to(self.cursor.saturating_add(1));
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.move_cursor_to(0);
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let last = self.current_list_len().saturating_sub(1);
+                self.move_cursor_to(last);
+            }
+            KeyCode::PageUp => {
+                self.move_cursor_to(self.cursor.saturating_sub(10));
+            }
+            KeyCode::PageDown => {
+                self.move_cursor_to(self.cursor.saturating_add(10));
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.tab == Tab::SendToIphone => {
+                self.enter_send_dir();
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace
+                if self.tab == Tab::SendToIphone =>
+            {
+                self.leave_send_dir();
+            }
+            KeyCode::Char('t') if self.tab == Tab::SendToIphone => {
+                self.cycle_shared_app();
             }
             KeyCode::Char(' ') => {
                 self.toggle_current_selection();
@@ -565,17 +944,45 @@ impl AppState {
             }
             KeyCode::Char('d') => {
                 if !self.is_copying() {
-                    self.dest_input = self.display_dest();
+                    self.dest_input = if self.tab == Tab::SendToIphone {
+                        self.display_send_dir()
+                    } else {
+                        self.display_dest()
+                    };
                     self.editing_dest = true;
                 }
             }
             KeyCode::Char('r') => {
                 if !self.is_copying() && !self.is_refreshing() {
-                    self.start_refresh();
+                    self.start_refresh(true);
                 }
             }
-            KeyCode::Enter | KeyCode::Char('c') => {
-                self.start_copy();
+            KeyCode::Enter => {
+                if self.tab == Tab::SendToIphone {
+                    if !self.send_selected.is_empty() {
+                        self.start_send();
+                    } else if self
+                        .send_entries
+                        .get(self.cursor)
+                        .is_some_and(|e| e.is_dir)
+                    {
+                        self.enter_send_dir();
+                    } else {
+                        self.start_send();
+                    }
+                } else {
+                    self.start_copy();
+                }
+            }
+            KeyCode::Char('c') => {
+                if self.tab == Tab::SendToIphone {
+                    self.start_send();
+                } else {
+                    self.start_copy();
+                }
+            }
+            KeyCode::Char('s') if self.tab == Tab::SendToIphone => {
+                self.start_send();
             }
             _ => {}
         }
@@ -584,9 +991,12 @@ impl AppState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_refresh(
     mount_dir_override: Option<PathBuf>,
     prev_guard: Option<device::MountGuard>,
+    force_rescan: bool,
+    notify_connect: bool,
     on_status: impl Fn(String),
     on_device: impl Fn(device::DeviceStatus),
     on_scan: impl Fn(scanner::ScanIndex),
@@ -594,12 +1004,19 @@ fn execute_refresh(
 ) -> RefreshOutcome {
     drop(prev_guard);
 
+    let mut preloaded_cache = None;
+    let mut shared_apps = Vec::new();
+
     let (device_status, guard) = if let Some(dir) = mount_dir_override {
         let status = device::DeviceStatus::Connected(device::DeviceInfo {
             udid: "local".to_string(),
             name: dir.display().to_string(),
             product_type: "MountDir".to_string(),
             ios_version: "-".to_string(),
+        });
+        shared_apps.push(device::SharedApp {
+            bundle_id: "local.inbox".to_string(),
+            display_name: "Local Mount Inbox".to_string(),
         });
         on_device(status.clone());
         (status, device::MountGuard::from_existing(dir))
@@ -609,18 +1026,21 @@ fn execute_refresh(
         on_device(status.clone());
         match &status {
             device::DeviceStatus::Connected(info) => {
-                device::notify_desktop(
-                    "iPhone Detected",
-                    &format!("{} (iOS {}) connected", info.display_label(), info.ios_version),
-                );
-                // Show cached media & albums immediately while mounting
-                if let Some(cached) = crate::cache::load_device_cache(&info.udid) {
-                    on_scan(cached.index);
-                    on_albums(cached.albums, cached.album_warning);
+                if notify_connect {
+                    device::notify_desktop(
+                        "iPhone Detected",
+                        &format!("{} (iOS {}) connected", info.display_label(), info.ios_version),
+                    );
+                }
+                // Load cache once: show immediately while mounting and reuse for post-mount check.
+                preloaded_cache = crate::cache::load_device_cache(&info.udid);
+                if let Some(cached) = &preloaded_cache {
+                    on_scan(cached.index.clone());
+                    on_albums(cached.albums.clone(), cached.album_warning.clone());
                 }
                 on_status(format!("Mounting {}...", info.display_label()));
-                match device::mount_iphone(&info.udid) {
-                    Ok(guard) => (status, guard),
+                let guard = match device::mount_iphone(&info.udid) {
+                    Ok(guard) => guard,
                     Err(err) => {
                         return RefreshOutcome {
                             device_status: status,
@@ -628,10 +1048,13 @@ fn execute_refresh(
                             scan_index: None,
                             albums: Vec::new(),
                             album_warning: None,
+                            shared_apps: Vec::new(),
                             status_msg: format!("Mount failed: {err}"),
                         };
                     }
-                }
+                };
+                shared_apps = device::list_file_sharing_apps(&info.udid);
+                (status, guard)
             }
             device::DeviceStatus::Untrusted { message, .. } => {
                 let msg = format!("{message} — press r to retry");
@@ -641,6 +1064,7 @@ fn execute_refresh(
                     scan_index: None,
                     albums: Vec::new(),
                     album_warning: None,
+                    shared_apps: Vec::new(),
                     status_msg: msg,
                 };
             }
@@ -651,6 +1075,7 @@ fn execute_refresh(
                     scan_index: None,
                     albums: Vec::new(),
                     album_warning: None,
+                    shared_apps: Vec::new(),
                     status_msg: "Plug in iPhone via USB — press r to retry".to_string(),
                 };
             }
@@ -665,32 +1090,38 @@ fn execute_refresh(
                     scan_index: None,
                     albums: Vec::new(),
                     album_warning: None,
+                    shared_apps: Vec::new(),
                     status_msg: msg,
                 };
             }
         }
     };
 
-    // Fast path: if cached index exists for this device UDID and DCIM/ is unchanged, rebase onto the new mount
-    if let device::DeviceStatus::Connected(info) = &device_status {
-        if info.udid != "local" {
-            if let Some(mut cached) = crate::cache::load_device_cache(&info.udid) {
-                on_status("Verifying cached media library...".to_string());
-                if crate::cache::is_dcim_unchanged(guard.path(), &cached.index) {
-                    crate::cache::rebase_scan_index(&mut cached.index, guard.path());
-                    let status_msg = format!(
-                        "Ready: {} items ({}) [cached]",
-                        cached.index.items.len(),
-                        scanner::format_bytes(cached.index.total_bytes)
-                    );
-                    return RefreshOutcome {
-                        device_status,
-                        mount_guard: Some(guard),
-                        scan_index: Some(cached.index),
-                        albums: cached.albums,
-                        album_warning: cached.album_warning,
-                        status_msg,
-                    };
+    // Fast path: reuse cached index when DCIM/ is unchanged and albums loaded cleanly.
+    if !force_rescan {
+        if let device::DeviceStatus::Connected(info) = &device_status {
+            if info.udid != "local" {
+                if let Some(mut cached) = preloaded_cache {
+                    if cached.album_warning.is_none() {
+                        on_status("Verifying cached media library...".to_string());
+                        if crate::cache::is_dcim_unchanged(guard.path(), &cached.index) {
+                            crate::cache::rebase_scan_index(&mut cached.index, guard.path());
+                            let status_msg = format!(
+                                "Ready: {} items ({}) [cached]",
+                                cached.index.items.len(),
+                                scanner::format_bytes(cached.index.total_bytes)
+                            );
+                            return RefreshOutcome {
+                                device_status,
+                                mount_guard: Some(guard),
+                                scan_index: Some(cached.index),
+                                albums: cached.albums,
+                                album_warning: cached.album_warning,
+                                shared_apps,
+                                status_msg,
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -725,6 +1156,7 @@ fn execute_refresh(
                 scan_index: Some(index),
                 albums: album_res.albums,
                 album_warning: album_res.warning,
+                shared_apps,
                 status_msg,
             }
         }
@@ -734,6 +1166,7 @@ fn execute_refresh(
             scan_index: None,
             albums: Vec::new(),
             album_warning: None,
+            shared_apps,
             status_msg: format!("Scan failed: {err}"),
         },
     }
@@ -752,25 +1185,21 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-fn default_dest_dir() -> PathBuf {
-    dirs::picture_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Copyzer")
-}
-
-fn format_copy_summary(summary: &copier::CopySummary) -> String {
+fn format_copy_summary(summary: &copier::CopySummary, is_send: bool) -> String {
     let prefix = if summary.cancelled {
         "Cancelled"
     } else {
         "Done"
     };
+    let verb = if is_send { "sent" } else { "copied" };
     let mut msg = format!(
-        "{prefix}: {} copied ({}), {} skipped",
+        "{prefix}: {} {verb} ({})",
         summary.copied_files,
         scanner::format_bytes(summary.copied_bytes),
-        summary.skipped_files
     );
+    if summary.skipped_files > 0 {
+        msg.push_str(&format!(", {} skipped", summary.skipped_files));
+    }
     if !summary.failed_files.is_empty() {
         msg.push_str(&format!(", {} failed", summary.failed_files.len()));
     }
@@ -814,7 +1243,7 @@ impl Drop for TerminalGuard {
 pub fn run(mount_dir: Option<PathBuf>, dest: Option<PathBuf>) -> anyhow::Result<()> {
     let mut guard = TerminalGuard::new()?;
     let mut app = AppState::new(mount_dir, dest);
-    app.start_refresh();
+    app.start_refresh(false);
 
     loop {
         app.poll_refresh_events();
@@ -822,7 +1251,7 @@ pub fn run(mount_dir: Option<PathBuf>, dest: Option<PathBuf>) -> anyhow::Result<
         if app.is_refreshing() || app.is_copying() {
             app.anim_tick = app.anim_tick.wrapping_add(1);
         }
-        guard.terminal.draw(|frame| ui::render(frame, &app))?;
+        guard.terminal.draw(|frame| ui::render(frame, &mut app))?;
 
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
@@ -928,5 +1357,88 @@ mod tests {
 
         // q quits when idle.
         assert!(app.handle_key(key(KeyCode::Char('q'))));
+    }
+
+    #[test]
+    fn ctrl_c_quits_idle_and_cancels_active_transfer() {
+        let mut app = AppState::new(None, None);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.handle_key(ctrl_c));
+
+        let (_tx, rx) = mpsc::channel();
+        app.copy_rx = Some(rx);
+        app.cancel_flag.store(false, Ordering::Relaxed);
+        assert!(!app.handle_key(ctrl_c));
+        assert!(app.cancel_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn start_copy_blocked_while_refreshing() {
+        let mount = setup_mock_mount();
+        let dest = TempDir::new().unwrap();
+        let mut app = AppState::new(
+            Some(mount.path().to_path_buf()),
+            Some(dest.path().to_path_buf()),
+        );
+        app.refresh();
+        let (_tx, rx) = mpsc::channel();
+        app.refresh_rx = Some(rx);
+
+        app.start_copy();
+        assert!(!app.is_copying());
+        assert!(app.status_msg.contains("Wait for device refresh"));
+    }
+
+    #[test]
+    fn send_tab_browses_selects_cycles_apps_and_edits_folder() {
+        let local = TempDir::new().unwrap();
+        let sub = local.path().join("Trip");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("A.JPG"), b"123").unwrap();
+        fs::write(local.path().join("B.HEIC"), b"12345").unwrap();
+
+        let mut app = AppState::new(None, Some(local.path().to_path_buf()));
+        app.shared_apps = vec![
+            device::SharedApp {
+                bundle_id: "com.one".to_string(),
+                display_name: "App One".to_string(),
+            },
+            device::SharedApp {
+                bundle_id: "com.two".to_string(),
+                display_name: "App Two".to_string(),
+            },
+        ];
+
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.tab, Tab::SendToIphone);
+        assert_eq!(app.send_entries.len(), 2);
+
+        // First entry is Trip/ folder — toggle select and select all
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.send_selected.len(), 1);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.send_selected.len(), 2);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.send_selected.is_empty());
+
+        // Enter opens folder when nothing checked
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.send_dir, sub);
+        assert_eq!(app.send_entries.len(), 1);
+
+        // Backspace navigates back to parent
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.send_dir, local.path());
+
+        // Cycle target app with t
+        assert_eq!(app.active_shared_app().unwrap().bundle_id, "com.one");
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.active_shared_app().unwrap().bundle_id, "com.two");
+
+        // d edits source folder on Tab 4
+        app.handle_key(key(KeyCode::Char('d')));
+        app.dest_input = sub.display().to_string();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.send_dir, sub);
     }
 }

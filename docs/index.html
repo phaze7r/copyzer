@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Copyzer v0.3.0 — Direct iPhone Media Extraction from the Terminal | Texodus</title>
+  <title>Copyzer v0.3.1 — Direct iPhone Media Extraction from the Terminal | Texodus</title>
   <meta name="description" content="Move 100+ GB of original iPhone photos, ProRAW files, and 4K video to Linux, macOS, and Windows over USB without iCloud or iTunes. Engineered by Texodus." />
   <link rel="icon" type="image/svg+xml" href="assets/copyzer.svg" />
   <link rel="stylesheet" href="styles.css" />
@@ -18,7 +18,7 @@
           <path d="M17 16H26M22 11L27 16L22 21" stroke="#2563EB" stroke-width="2.4" stroke-linecap="square" />
         </svg>
         <span>COPYZER</span>
-        <span class="brand-version">v0.3.0</span>
+        <span class="brand-version">v0.3.1</span>
       </a>
 
       <nav class="nav-center" aria-label="Primary Navigation">
@@ -30,7 +30,7 @@
       </nav>
 
       <div class="topbar-controls">
-        <a class="topbar-install-btn" href="#install">Get v0.3.0</a>
+        <a class="topbar-install-btn" href="#install">Get v0.3.1</a>
 
         <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle dark and light theme">
           <span class="theme-indicator" aria-hidden="true"></span>
@@ -49,10 +49,10 @@
 
     <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile Navigation">
       <div class="mobile-drawer-inner">
-        <a href="#install" class="mobile-cta-link">Install Copyzer v0.3.0</a>
+        <a href="#install" class="mobile-cta-link">Install Copyzer v0.3.1</a>
         <a href="#architecture">Architecture &amp; capabilities</a>
         <a href="#reference">Keyboard &amp; CLI reference</a>
-        <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0" target="_blank" rel="noopener">Download v0.3.0 binaries</a>
+        <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1" target="_blank" rel="noopener">Download v0.3.1 binaries</a>
         <a href="https://github.com/phaze7r/copyzer" target="_blank" rel="noopener">GitHub repository</a>
         <a href="https://texodus.tech" target="_blank" rel="noopener">Texodus (texodus.tech)</a>
       </div>
@@ -75,8 +75,8 @@
         </p>
 
         <div class="hero-actions">
-          <a class="btn btn-cta" href="#install">Install Copyzer v0.3.0</a>
-          <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0" target="_blank" rel="noopener">Download binaries</a>
+          <a class="btn btn-cta" href="#install">Install Copyzer v0.3.1</a>
+          <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1" target="_blank" rel="noopener">Download binaries</a>
           <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer" target="_blank" rel="noopener">View source</a>
         </div>
 
@@ -96,7 +96,7 @@
 
       <!-- Interactive TUI Simulator -->
       <div class="hero-right">
-        <div class="tui-window" aria-label="Interactive Copyzer v0.3.0 Terminal Interface">
+        <div class="tui-window" aria-label="Interactive Copyzer v0.3.1 Terminal Interface">
           <div class="tui-titlebar">
             <div class="tui-controls-sq" aria-hidden="true">
               <span></span><span></span><span></span>
@@ -107,7 +107,7 @@
 
           <div class="tui-body">
             <div class="tui-box tui-header-row">
-              <span class="tui-logo-text">COPYZER v0.3.0</span>
+              <span class="tui-logo-text">COPYZER v0.3.1</span>
               <span class="tui-device-badge">&#x067E;&#x069A;&#x062A;&#x0648; &middot; iPhone 16 Pro (iOS 27.0.1)</span>
               <span class="tui-dest">Dest: ~/Pictures/Copyzer</span>
             </div>
@@ -116,6 +116,7 @@
               <button class="tui-tab" type="button" data-tuitab="years">[1] Years &amp; Months</button>
               <button class="tui-tab active" type="button" data-tuitab="albums">[2] Albums</button>
               <button class="tui-tab" type="button" data-tuitab="dcim">[3] DCIM Folders</button>
+              <button class="tui-tab" type="button" data-tuitab="send">[4] Send to iPhone</button>
             </div>
 
             <!-- Tab 1: Years & Months -->
@@ -217,6 +218,29 @@
               </div>
             </div>
 
+            <!-- Tab 4: Send to iPhone -->
+            <div id="tuitab-send" class="tui-list-box hidden">
+              <span class="tui-box-label">Send to iPhone &middot; Target: Copyzer (via Brave) &middot; Lossless</span>
+              <div class="tui-row selected-cursor">
+                <span>&#9654; [x]</span>
+                <span>Trip/</span>
+                <span class="tui-count">Folder</span>
+                <span class="tui-size">&mdash;</span>
+              </div>
+              <div class="tui-row">
+                <span>&nbsp;&nbsp;[x]</span>
+                <span>IMG_4821.HEIC</span>
+                <span class="tui-count">HEIC</span>
+                <span class="tui-size">4.2 MB</span>
+              </div>
+              <div class="tui-row">
+                <span>&nbsp;&nbsp;[ ]</span>
+                <span>VID_0192.MOV</span>
+                <span class="tui-count">MOV</span>
+                <span class="tui-size">186.4 MB</span>
+              </div>
+            </div>
+
             <!-- High-Visibility 5-Line Transfer / Cache Status Panel -->
             <div class="tui-footer-box">
               <div class="tui-wave-line">
@@ -269,8 +293,8 @@
             Add the GitHub-hosted <code>[copyzer]</code> repository once. Pacman installs the binary, desktop launcher, and USB-A / hub power rules, and keeps Copyzer updated whenever you run <code>sudo pacman -Syu</code>.
           </p>
           <div class="os-panel-links">
-            <a class="btn btn-cta" href="https://github.com/phaze7r/copyzer/releases/download/v0.3.0/copyzer-0.3.0-1-x86_64.pkg.tar.zst">Download .pkg.tar.zst</a>
-            <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0" target="_blank" rel="noopener">All v0.3.0 assets</a>
+            <a class="btn btn-cta" href="https://github.com/phaze7r/copyzer/releases/download/v0.3.1/copyzer-0.3.1-1-x86_64.pkg.tar.zst">Download .pkg.tar.zst</a>
+            <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1" target="_blank" rel="noopener">All v0.3.1 assets</a>
           </div>
         </div>
 
@@ -301,7 +325,7 @@ sudo pacman -Syu copyzer</code></pre>
           </p>
           <div class="os-panel-links">
             <a class="btn btn-cta" href="https://raw.githubusercontent.com/phaze7r/copyzer/main/install.sh" target="_blank" rel="noopener">View install.sh</a>
-            <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0" target="_blank" rel="noopener">Download tar.gz archives</a>
+            <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1" target="_blank" rel="noopener">Download tar.gz archives</a>
           </div>
         </div>
 
@@ -331,8 +355,8 @@ sudo pacman -Syu copyzer</code></pre>
             Download the standalone Windows archive with bundled SQLite. Pair your iPhone using Apple Devices or iTunes with <code>libimobiledevice</code> tools in your <code>PATH</code>, then run <code>copyzer.exe</code> in Windows Terminal or PowerShell.
           </p>
           <div class="os-panel-links">
-            <a class="btn btn-cta" href="https://github.com/phaze7r/copyzer/releases/download/v0.3.0/copyzer-v0.3.0-windows-x86_64.zip">Download Windows .zip</a>
-            <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0" target="_blank" rel="noopener">View SHA-256 checksums</a>
+            <a class="btn btn-cta" href="https://github.com/phaze7r/copyzer/releases/download/v0.3.1/copyzer-v0.3.1-windows-x86_64.zip">Download Windows .zip</a>
+            <a class="btn btn-secondary" href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1" target="_blank" rel="noopener">View SHA-256 checksums</a>
           </div>
         </div>
 
@@ -342,10 +366,10 @@ sudo pacman -Syu copyzer</code></pre>
               <span>PowerShell download &amp; launch</span>
               <button class="copy-btn" type="button" data-copy="cmd-win">Copy command</button>
             </div>
-            <pre class="cmd-card-pre"><code id="cmd-win">$url = "https://github.com/phaze7r/copyzer/releases/download/v0.3.0/copyzer-v0.3.0-windows-x86_64.zip"
+            <pre class="cmd-card-pre"><code id="cmd-win">$url = "https://github.com/phaze7r/copyzer/releases/download/v0.3.1/copyzer-v0.3.1-windows-x86_64.zip"
 Invoke-WebRequest -Uri $url -OutFile "copyzer.zip"
 Expand-Archive -Path "copyzer.zip" -DestinationPath "." -Force
-.\copyzer-v0.3.0-windows-x86_64\copyzer.exe</code></pre>
+.\copyzer-v0.3.1-windows-x86_64\copyzer.exe</code></pre>
           </div>
         </div>
       </div>
@@ -365,10 +389,10 @@ Expand-Archive -Path "copyzer.zip" -DestinationPath "." -Force
         <div class="os-cmd-stack">
           <div class="cmd-card">
             <div class="cmd-card-bar">
-              <span>Build and install v0.3.0 via Cargo</span>
+              <span>Build and install v0.3.1 via Cargo</span>
               <button class="copy-btn" type="button" data-copy="cmd-cargo">Copy command</button>
             </div>
-            <pre class="cmd-card-pre"><code id="cmd-cargo">cargo install --git https://github.com/phaze7r/copyzer --tag v0.3.0</code></pre>
+            <pre class="cmd-card-pre"><code id="cmd-cargo">cargo install --git https://github.com/phaze7r/copyzer --tag v0.3.1</code></pre>
           </div>
         </div>
       </div>
@@ -379,7 +403,7 @@ Expand-Archive -Path "copyzer.zip" -DestinationPath "." -Force
       <div class="section-header">
         <h2 class="section-title">Engineered for zero-loss media extraction.</h2>
         <p class="section-subtitle">
-          Every subsystem in Copyzer v0.3.0 is built around deterministic file integrity, instant reconnect caching, and hardware-level USB stability.
+          Every subsystem in Copyzer v0.3.1 is built around deterministic file integrity, instant reconnect caching, and hardware-level USB stability.
         </p>
       </div>
 
@@ -443,35 +467,43 @@ Expand-Archive -Path "copyzer.zip" -DestinationPath "." -Force
           <table class="key-table">
             <tbody>
               <tr>
-                <td>Tab / 1 / 2 / 3</td>
-                <td>Switch between Years &amp; Months, Albums, and DCIM views</td>
+                <td>Tab / Shift+Tab / 1&ndash;4</td>
+                <td>Switch between Years &amp; Months, Albums, DCIM, and Send to iPhone</td>
               </tr>
               <tr>
                 <td>j / k or &uarr; / &darr;</td>
-                <td>Move cursor across media buckets</td>
+                <td>Move cursor across media buckets or local files</td>
               </tr>
               <tr>
                 <td>Space</td>
-                <td>Toggle selection on highlighted album, year, or folder</td>
+                <td>Toggle selection on highlighted album, year, folder, or file</td>
               </tr>
               <tr>
                 <td>a</td>
                 <td>Select all or deselect all in current view</td>
               </tr>
               <tr>
-                <td>Enter / c</td>
-                <td>Copy selected buckets into named destination folders</td>
+                <td>&larr; / &rarr; / Backspace</td>
+                <td>Browse parent or enter folder (Send to iPhone)</td>
+              </tr>
+              <tr>
+                <td>t</td>
+                <td>Switch target Files-visible iPhone app (Send to iPhone)</td>
+              </tr>
+              <tr>
+                <td>Enter / c / s</td>
+                <td>Copy selected buckets or send selected files losslessly to iPhone</td>
               </tr>
               <tr>
                 <td>d</td>
-                <td>Edit destination directory path inline</td>
+                <td>Edit destination or local source directory path inline</td>
               </tr>
               <tr>
                 <td>r</td>
-                <td>Re-verify device connection and rescan media library</td>
+                <td>Re-verify device connection and force full rescan</td>
               </tr>
               <tr>
-                <td>q / Esc</td>
+                <td>Ctrl+C / q / Esc</td>
                 <td>Cancel active transfer immediately or quit</td>
               </tr>
             </tbody>
@@ -493,7 +525,13 @@ copyzer scan
 copyzer copy --album "Project Indigo" --dest ~/Pictures/Copyzer
 
 # Copy an entire year or month
-copyzer copy --year 2026 --month 2025-11 --dest ~/Pictures/Copyzer</code></pre>
+copyzer copy --year 2026 --month 2025-11 --dest ~/Pictures/Copyzer
+
+# List Files-visible apps on the connected iPhone
+copyzer send --list-apps
+
+# Send local photos/folders losslessly to iPhone (Files &rarr; On My iPhone &rarr; &lt;App&gt; &rarr; Copyzer)
+copyzer send --app org.videolan.vlc-ios ~/Pictures/Trip/</code></pre>
         </div>
       </div>
     </section>
@@ -515,7 +553,7 @@ copyzer copy --year 2026 --month 2025-11 --dest ~/Pictures/Copyzer</code></pre>
             </svg>
             <div class="footer-wordmark">
               <span class="footer-wordmark-title">COPYZER</span>
-              <span class="footer-wordmark-sub">RELEASE v0.3.0 &middot; MIT LICENSE</span>
+              <span class="footer-wordmark-sub">RELEASE v0.3.1 &middot; MIT LICENSE</span>
             </div>
           </a>
           <p class="footer-tagline">
@@ -533,7 +571,7 @@ copyzer copy --year 2026 --month 2025-11 --dest ~/Pictures/Copyzer</code></pre>
 
         <div class="footer-col">
           <span class="footer-col-title">Releases &amp; Packages</span>
-          <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0" target="_blank" rel="noopener">Release v0.3.0</a>
+          <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1" target="_blank" rel="noopener">Release v0.3.1</a>
           <a href="https://github.com/phaze7r/copyzer/releases/latest" target="_blank" rel="noopener">Arch Pacman Repo</a>
           <a href="https://raw.githubusercontent.com/phaze7r/copyzer/main/install.sh" target="_blank" rel="noopener">install.sh Script</a>
           <a href="https://github.com/phaze7r/copyzer/issues" target="_blank" rel="noopener">Issue Tracker</a>
@@ -593,7 +631,8 @@ copyzer copy --year 2026 --month 2025-11 --dest ~/Pictures/Copyzer</code></pre>
       const tuiPanels = {
         years: document.getElementById('tuitab-years'),
         albums: document.getElementById('tuitab-albums'),
-        dcim: document.getElementById('tuitab-dcim')
+        dcim: document.getElementById('tuitab-dcim'),
+        send: document.getElementById('tuitab-send')
       };
       tuiTabs.forEach(function (btn) {
         btn.addEventListener('click', function () {

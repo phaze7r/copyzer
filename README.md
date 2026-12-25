@@ -7,7 +7,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-2563EB?style=flat-square" alt="Release v0.3.0" /></a>
+    <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/release-v0.3.1-2563EB?style=flat-square" alt="Release v0.3.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square" alt="MIT License" /></a>
     <a href="https://phaze7r.github.io/copyzer/"><img src="https://img.shields.io/badge/site-GitHub_Pages-0F172A?style=flat-square" alt="Website" /></a>
     <a href="https://texodus.tech"><img src="https://img.shields.io/badge/brand-texodus.tech-1E293B?style=flat-square" alt="Texodus" /></a>
@@ -20,11 +20,18 @@
 
 ## Interface
 
-| Years & Months View | Albums, Help & Live Copy Progress |
-| :---: | :---: |
-| ![Copyzer Years and Months TUI](docs/assets/tui-main.png) | ![Copyzer Albums and Progress TUI](docs/assets/tui-progress.png) |
+| Years & Months View | Albums, Help & Live Copy Progress | Send to iPhone (`v0.3.1`) |
+| :---: | :---: | :---: |
+| ![Copyzer Years and Months TUI](docs/assets/tui-main.png) | ![Copyzer Albums and Progress TUI](docs/assets/tui-progress.png) | ![Copyzer Send to iPhone TUI](docs/assets/tui-send.jpg) |
 
-## What's New in v0.3.0
+## What's New in v0.3.1
+
+- **Send Gallery Files Back to iPhone (`[4] Send to iPhone` & `copyzer send`)** — Bit-for-bit lossless USB transfer (zero compression, exact original size verified before rename, EXIF/GPS/QuickTime metadata & timestamps preserved) directly into the iPhone's `Copyzer` folder (`Files → On My iPhone → <App> → Copyzer`).
+- **Smart Default App Selection** — Automatically prioritizes Files-visible browsers, media players, and document apps (e.g. VLC, Brave, Chrome, Documents) ahead of unrelated system apps.
+- **Consistent 4-Zone TUI** — Fixed footer height, muted column headers, right-aligned counts & sizes, live selection totals, persistent scrolling, and context-aware key hints.
+- **Reliability & Bug Fixes** — `Ctrl+C` quit/cancel handling, refresh-safe transfers, accurate `skipped_bytes` gauge progress, FUSE/AFC/exFAT `sync_data`/`mtime` resilience, and cache-bypassing manual refresh (`r`).
+
+## Previously in v0.3.0
 
 - **User-Created Albums Fix (`#1`)** — Stages `PhotoData/Photos.sqlite` (+ `-wal` / `-shm`) locally before querying (with automatic `afcclient` fallback when FUSE blocks direct SQLite reads), filters strictly to user-created albums (`ZKIND = 2`), and verifies the active `Z_*ASSETS` join table against `ZGENERICALBUM` (`ZASSET` and `ZGENERICASSET`).
 - **macOS & Windows Prebuilt Releases** — Ships native prebuilt binaries for **Linux (`x86_64`)**, **macOS (`aarch64` Apple Silicon & `x86_64`)**, and **Windows (`x86_64`)**, with `afcclient` fallback when `ifuse` is not installed.
@@ -95,7 +102,7 @@ sudo pacman -Syu   # or: yay -Syu
 
 ### Option 2: Universal Linux & macOS (`install.sh` / Prebuilt Release)
 
-Download and install the `v0.3.0` release binary:
+Download and install the `v0.3.1` release binary:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/phaze7r/copyzer/main/install.sh | bash
@@ -105,12 +112,12 @@ Pass `--user` (or run without root) to install into `~/.local/bin` instead of `/
 
 ### Option 3: Windows (`x86_64` Prebuilt ZIP)
 
-Download `copyzer-v0.3.0-windows-x86_64.zip` from the [v0.3.0 Releases page](https://github.com/phaze7r/copyzer/releases/tag/v0.3.0), extract `copyzer.exe`, and run it in Windows Terminal or PowerShell.
+Download `copyzer-v0.3.1-windows-x86_64.zip` from the [v0.3.1 Releases page](https://github.com/phaze7r/copyzer/releases/tag/v0.3.1), extract `copyzer.exe`, and run it in Windows Terminal or PowerShell.
 
 ### Option 4: Cargo
 
 ```bash
-cargo install --git https://github.com/phaze7r/copyzer --tag v0.3.0
+cargo install --git https://github.com/phaze7r/copyzer --tag v0.3.1
 ```
 
 ## Connecting Your iPhone (Important)
@@ -127,15 +134,17 @@ Launch the TUI by running `copyzer` (or selecting **Copyzer** from your app laun
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `1`–`3` | Switch view (`Years/Months`, `Albums`, `DCIM Folders`) |
-| `Up` / `Down` or `j` / `k` | Navigate |
+| `Tab` / `Shift+Tab` / `1`–`4` | Switch view (`Years/Months`, `Albums`, `DCIM Folders`, `Send to iPhone`) |
+| `Up` / `Down` or `j` / `k` | Navigate (`PgUp`/`PgDn`, `g`/`G` to jump) |
 | `Space` | Toggle selection |
 | `a` | Select all / none in current view |
-| `d` | Edit destination path (default `~/Pictures/Copyzer`) |
-| `r` | Refresh device & rescan |
-| `Enter` / `c` | Start copy |
+| `d` | Edit destination path (or local source folder on `Send to iPhone`) |
+| `Left` / `Right` / `Backspace` | Browse parent / enter folder (`Send to iPhone`) |
+| `t` | Switch target Files-visible iPhone app (`Send to iPhone`) |
+| `r` | Refresh device & force rescan |
+| `Enter` / `c` / `s` | Start copy or send |
 | `?` | Toggle help overlay |
-| `q` / `Esc` | Cancel active copy or quit and unmount cleanly |
+| `Ctrl+C` / `q` / `Esc` | Cancel active transfer or quit and unmount cleanly |
 
 ## CLI Usage
 
@@ -151,6 +160,12 @@ copyzer scan --json
 
 # Copy media headlessly
 copyzer copy --year 2026 --month 11
+
+# List Files-visible apps on the connected iPhone
+copyzer send --list-apps
+
+# Send local photos/folders back to the iPhone (appears in Files → On My iPhone → <App> → Copyzer)
+copyzer send --app org.videolan.vlc-ios ~/Pictures/Trip/
 ```
 
 ## Roadmap & Future Features (v0.3+)

@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 #[command(
     name = "copyzer",
     version,
-    about = "Fast, keyboard-first iPhone media copier for Arch Linux & Omarchy"
+    about = "Fast, keyboard-first iPhone media copier for Linux, macOS, and Windows"
 )]
 pub struct Cli {
     #[arg(long, global = true)]
@@ -51,11 +51,22 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    Send {
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        list_apps: bool,
+        #[arg(long, default_value = "Copyzer")]
+        folder: String,
+        #[arg(long)]
+        json: bool,
+        paths: Vec<PathBuf>,
+    },
 }
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
-    let dest = cli.dest.unwrap_or_else(default_dest);
+    let dest = cli.dest.unwrap_or_else(copier::default_dest_dir);
 
     match cli.command {
         None => crate::tui::run(cli.mount_dir, Some(dest)),
@@ -82,6 +93,13 @@ pub fn run() -> Result<()> {
                 json,
             },
         ),
+        Some(Commands::Send {
+            app,
+            list_apps,
+            folder,
+            json,
+            paths,
+        }) => run_send(cli.mount_dir, app, list_apps, folder, json, paths),
     }
 }
 
@@ -93,16 +111,6 @@ struct CopyArgs {
     all: bool,
     flat: bool,
     json: bool,
-}
-
-fn default_dest() -> PathBuf {
-    dirs::picture_dir()
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Pictures")
-        })
-        .join("Copyzer")
 }
 
 fn resolve_mount(mount_dir: Option<PathBuf>) -> Result<MountGuard> {
@@ -336,6 +344,121 @@ fn resolve_layout(args: &CopyArgs) -> DestLayout {
     DestLayout::YearMonth
 }
 
+fn run_send(
+    mount_dir: Option<PathBuf>,
+    app: Option<String>,
+    list_apps: bool,
+    folder: String,
+    json: bool,
+    paths: Vec<PathBuf>,
+) -> Result<()> {
+    if list_apps {
+        let apps = if mount_dir.is_some() {
+            vec![device::SharedApp {
+                bundle_id: "local.inbox".to_string(),
+                display_name: "Local Mount Inbox".to_string(),
+            }]
+        } else {
+            match device::detect_device() {
+                DeviceStatus::Connected(info) => device::list_file_sharing_apps(&info.udid),
+                DeviceStatus::Untrusted { message, .. } => bail!("{message}"),
+                DeviceStatus::NoDevice => {
+                    bail!("No iPhone detected. Connect via USB, unlock it, and tap Trust.")
+                }
+                DeviceStatus::MissingTools(tools) => {
+                    bail!(
+                        "Missing required tools: {}. Install libimobiledevice and ifuse.",
+                        tools.join(", ")
+                    )
+                }
+            }
+        };
+
+        if json {
+            println!("{}", serde_json::to_string_pretty(&apps)?);
+        } else if apps.is_empty() {
+            println!("No file-sharing apps found.");
+            println!("Hint: Install a Files-visible app such as VLC, Chrome, or Documents on your iPhone.");
+        } else {
+            println!("File-sharing apps ({}):", apps.len());
+            for a in &apps {
+                println!("  {}  ({})", a.display_name, a.bundle_id);
+            }
+        }
+        return Ok(());
+    }
+
+    if paths.is_empty() {
+        bail!("No files or folders specified. Pass one or more paths, or use --list-apps.");
+    }
+
+    let (udid, target_app_id, target_app_name) = if mount_dir.is_some() {
+        (None, app, "Local Mount Inbox".to_string())
+    } else {
+        let info = match device::detect_device() {
+            DeviceStatus::Connected(info) => info,
+            DeviceStatus::Untrusted { message, .. } => bail!("{message}"),
+            DeviceStatus::NoDevice => {
+                bail!("No iPhone detected. Connect via USB, unlock it, and tap Trust.")
+            }
+            DeviceStatus::MissingTools(tools) => {
+                bail!(
+                    "Missing required tools: {}. Install libimobiledevice and ifuse.",
+                    tools.join(", ")
+                )
+            }
+        };
+        let apps = device::list_file_sharing_apps(&info.udid);
+        let (bundle_id, display_name) = if let Some(requested) = app {
+            let name = apps
+                .iter()
+                .find(|a| a.bundle_id == requested)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| requested.clone());
+            (requested, name)
+        } else if let Some(first) = apps.first() {
+            (first.bundle_id.clone(), first.display_name.clone())
+        } else {
+            bail!(
+                "No Files-visible apps found on iPhone. Install VLC, Chrome, or Documents, or pass --app <bundle-id>."
+            );
+        };
+        (Some(info.udid), Some(bundle_id), display_name)
+    };
+
+    let cancel = AtomicBool::new(false);
+    let summary = copier::send_files_to_iphone(
+        udid.as_deref(),
+        mount_dir.as_deref(),
+        target_app_id.as_deref(),
+        &folder,
+        &paths,
+        &cancel,
+        |_| {},
+    )?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    println!(
+        "Send complete to {target_app_name}/{folder}: {} sent ({}), {} skipped, {} failed",
+        summary.copied_files,
+        scanner::format_bytes(summary.copied_bytes),
+        summary.skipped_files,
+        summary.failed_files.len(),
+    );
+    for (file, err) in &summary.failed_files {
+        eprintln!("  failed: {file}: {err}");
+    }
+    println!(
+        "On iPhone: Files → On My iPhone → {target_app_name} → {folder} → Select All → Save to Photos"
+    );
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +498,43 @@ mod tests {
                 assert!(!all);
                 assert!(!flat);
                 assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_send_list_apps_and_paths() {
+        let cli = Cli::try_parse_from(["copyzer", "send", "--list-apps", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Send {
+                list_apps: true,
+                json: true,
+                ..
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "copyzer",
+            "send",
+            "--app",
+            "org.videolan.vlc-ios",
+            "./photo.jpg",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Send {
+                app,
+                list_apps,
+                folder,
+                paths,
+                ..
+            }) => {
+                assert_eq!(app.as_deref(), Some("org.videolan.vlc-ios"));
+                assert!(!list_apps);
+                assert_eq!(folder, "Copyzer");
+                assert_eq!(paths, vec![PathBuf::from("./photo.jpg")]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
