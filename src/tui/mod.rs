@@ -105,6 +105,8 @@ pub struct AppState {
     pub show_help: bool,
     pub copy_rx: Option<mpsc::Receiver<CopyEvent>>,
     pub refresh_rx: Option<mpsc::Receiver<RefreshEvent>>,
+    update_rx: Option<mpsc::Receiver<Option<crate::update::UpdateInfo>>>,
+    pub update_available: Option<crate::update::UpdateInfo>,
     pub cancel_flag: Arc<AtomicBool>,
     pub transfer_direction: Option<TransferDirection>,
     pub copy_progress: Option<copier::CopyProgress>,
@@ -147,6 +149,8 @@ impl AppState {
             show_help: false,
             copy_rx: None,
             refresh_rx: None,
+            update_rx: None,
+            update_available: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             transfer_direction: None,
             copy_progress: None,
@@ -165,6 +169,27 @@ impl AppState {
 
     pub fn is_refreshing(&self) -> bool {
         self.refresh_rx.is_some()
+    }
+
+    pub fn start_update_check(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update::check_for_update(true));
+        });
+    }
+
+    pub fn poll_update_events(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        if let Ok(info) = rx.try_recv() {
+            self.update_available = info;
+            self.update_rx = None;
+        }
     }
 
     /// Formats a path with `~` in place of the user's home directory so local usernames aren't shown on screen.
@@ -1244,10 +1269,12 @@ pub fn run(mount_dir: Option<PathBuf>, dest: Option<PathBuf>) -> anyhow::Result<
     let mut guard = TerminalGuard::new()?;
     let mut app = AppState::new(mount_dir, dest);
     app.start_refresh(false);
+    app.start_update_check();
 
     loop {
         app.poll_refresh_events();
         app.poll_copy_events();
+        app.poll_update_events();
         if app.is_refreshing() || app.is_copying() {
             app.anim_tick = app.anim_tick.wrapping_add(1);
         }

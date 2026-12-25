@@ -14,7 +14,7 @@ pub struct DeviceCache {
     pub album_warning: Option<String>,
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {

@@ -7,3 +7,4 @@ pub mod rtl;
 pub mod scanner;
 pub mod theme;
 pub mod tui;
+pub mod update;

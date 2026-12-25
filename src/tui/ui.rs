@@ -68,7 +68,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         .constraints([Constraint::Min(24), Constraint::Min(18)])
         .split(inner);
 
-    let left = Line::from(vec![
+    let mut left_spans = vec![
         Span::styled(
             concat!(" COPYZER v", env!("CARGO_PKG_VERSION"), " "),
             Style::default()
@@ -83,7 +83,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 .fg(app.theme.background)
                 .add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+    if let Some(upd) = &app.update_available {
+        left_spans.push(Span::raw(" "));
+        left_spans.push(Span::styled(
+            format!(" ↑ v{} (? update) ", upd.latest_version),
+            Style::default()
+                .bg(app.theme.warning)
+                .fg(app.theme.background)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let left = Line::from(left_spans);
 
     let label = if app.tab == Tab::SendToIphone {
         "From"
@@ -666,12 +677,13 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let width = 72.min(area.width.saturating_sub(2));
-    let height = 18.min(area.height.saturating_sub(2));
+    let base_height = if app.update_available.is_some() { 20 } else { 18 };
+    let width = 74.min(area.width.saturating_sub(2));
+    let height = base_height.min(area.height.saturating_sub(2));
     let popup = centered_rect(width, height, area);
     frame.render_widget(Clear, popup);
 
-    let help_lines = vec![
+    let mut help_lines = vec![
         Line::from(""),
         Line::from("  Tab / Shift+Tab / 1-4   Switch view (Years, Albums, DCIM, Send)"),
         Line::from("  Up/k, Down/j            Move cursor"),
@@ -692,6 +704,15 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             Style::default().fg(app.theme.muted),
         )),
     ];
+    if let Some(upd) = &app.update_available {
+        help_lines.push(Line::from(""));
+        help_lines.push(Line::from(Span::styled(
+            format!("  Update v{}: {}", upd.latest_version, upd.update_command),
+            Style::default()
+                .fg(app.theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
 
     let help = Paragraph::new(help_lines)
         .style(
