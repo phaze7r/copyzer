@@ -37,6 +37,12 @@ const DOCTOR_TOOLS: &[&str] = &["idevice_id", "ideviceinfo", "idevicepair", "ifu
 const UNTRUSTED_MESSAGE: &str = "Unlock your iPhone and tap Trust";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SharedApp {
+    pub bundle_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub udid: String,
     pub name: String,
@@ -254,6 +260,177 @@ impl Drop for MountGuard {
             let _ = std::fs::remove_dir(&self.path);
         }
     }
+}
+
+pub fn has_ifuse() -> bool {
+    tool_in_path("ifuse")
+}
+
+pub fn has_afcclient() -> bool {
+    tool_in_path("afcclient")
+}
+
+fn parse_csv_row(line: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                cols.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    cols.push(cur);
+    cols
+}
+
+fn app_priority(app: &SharedApp) -> u8 {
+    let name = app.display_name.to_ascii_lowercase();
+    let id = app.bundle_id.to_ascii_lowercase();
+    const PREFERRED: &[&str] = &[
+        "vlc",
+        "documents",
+        "filebrowser",
+        "fe file",
+        "brave",
+        "chrome",
+        "firefox",
+        "safari",
+        "pages",
+        "keynote",
+        "numbers",
+        "files",
+    ];
+    if PREFERRED.iter().any(|p| name.contains(p) || id.contains(p)) {
+        0
+    } else if id.starts_with("com.apple.") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Parses `ifuse --list-apps` CSV output (3-column `"id","version","name"` or 2-column `"id","name"`).
+pub fn parse_list_apps(raw: &str) -> Vec<SharedApp> {
+    let mut apps = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols = parse_csv_row(trimmed);
+        if cols.len() < 2 {
+            continue;
+        }
+        let bundle_id = cols[0].trim();
+        if bundle_id.is_empty() || bundle_id.eq_ignore_ascii_case("CFBundleIdentifier") {
+            continue;
+        }
+        let raw_name = if cols.len() >= 3 {
+            cols[2].trim()
+        } else {
+            cols[1].trim()
+        };
+        let display_name = if raw_name.is_empty() {
+            bundle_id.to_string()
+        } else {
+            raw_name.to_string()
+        };
+        apps.push(SharedApp {
+            bundle_id: bundle_id.to_string(),
+            display_name,
+        });
+    }
+    apps.sort_by_key(|a| (app_priority(a), a.display_name.to_ascii_lowercase()));
+    apps
+}
+
+pub fn list_file_sharing_apps(udid: &str) -> Vec<SharedApp> {
+    if udid.is_empty() || udid == "local" || !tool_in_path("ifuse") {
+        return Vec::new();
+    }
+    retry_with_backoff(2, &[200], || {
+        let out = Command::new("ifuse")
+            .args(["-u", udid, "--list-apps"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(parse_list_apps(&String::from_utf8_lossy(&out.stdout)))
+    })
+    .unwrap_or_default()
+}
+
+pub fn mount_app_documents(udid: &str, bundle_id: &str) -> Result<MountGuard> {
+    cleanup_stale_mounts();
+
+    let base_dir = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir);
+
+    let dir = tempfile::Builder::new()
+        .prefix("copyzer-app-")
+        .tempdir_in(&base_dir)
+        .or_else(|_| tempfile::Builder::new().prefix("copyzer-app-").tempdir())
+        .context("failed to create temporary app mount directory")?
+        .keep();
+
+    #[cfg(unix)]
+    {
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match Command::new("ifuse")
+            .args(["-u", udid, "--documents", bundle_id])
+            .arg(&dir)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                return Ok(MountGuard {
+                    path: dir,
+                    udid: Some(udid.to_string()),
+                    owns_mount: true,
+                    is_staged_dir: false,
+                });
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    stderr
+                };
+                last_err = Some(anyhow::anyhow!(
+                    "ifuse failed to mount documents for {bundle_id}: {detail}"
+                ));
+            }
+            Err(err) => {
+                last_err = Some(anyhow::Error::new(err).context("failed to execute ifuse"));
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(300 * (attempt as u64 + 1)));
+        }
+    }
+
+    let _ = std::fs::remove_dir(&dir);
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("ifuse failed to mount documents for {bundle_id}")))
 }
 
 fn tool_in_path(tool: &str) -> bool {
@@ -720,5 +897,56 @@ SerialNumber: ABC123
         });
         assert_eq!(res, Some("connected"));
         assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn parse_list_apps_handles_3col_2col_quotes_and_sorting() {
+        let sample = r#""CFBundleIdentifier","CFBundleVersion","CFBundleDisplayName"
+"com.apple.Fitness","1.0","Fitness"
+"org.videolan.vlc-ios","3.5.0","VLC"
+"com.brave.ios.browser","65","Brave"
+"com.example.docs","1.0","Docs, ""Pro"""
+"com.google.chrome.ios","128",""
+"io.tailscale.ipn.ios","1.0","Tailscale"
+"#;
+        let apps = parse_list_apps(sample);
+        assert_eq!(
+            apps,
+            vec![
+                SharedApp {
+                    bundle_id: "com.brave.ios.browser".to_string(),
+                    display_name: "Brave".to_string(),
+                },
+                SharedApp {
+                    bundle_id: "com.google.chrome.ios".to_string(),
+                    display_name: "com.google.chrome.ios".to_string(),
+                },
+                SharedApp {
+                    bundle_id: "org.videolan.vlc-ios".to_string(),
+                    display_name: "VLC".to_string(),
+                },
+                SharedApp {
+                    bundle_id: "com.example.docs".to_string(),
+                    display_name: "Docs, \"Pro\"".to_string(),
+                },
+                SharedApp {
+                    bundle_id: "io.tailscale.ipn.ios".to_string(),
+                    display_name: "Tailscale".to_string(),
+                },
+                SharedApp {
+                    bundle_id: "com.apple.Fitness".to_string(),
+                    display_name: "Fitness".to_string(),
+                },
+            ]
+        );
+
+        let two_col = "\"org.videolan.vlc-ios\",\"VLC\"\n";
+        assert_eq!(
+            parse_list_apps(two_col),
+            vec![SharedApp {
+                bundle_id: "org.videolan.vlc-ios".to_string(),
+                display_name: "VLC".to_string(),
+            }]
+        );
     }
 }

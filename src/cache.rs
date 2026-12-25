@@ -116,7 +116,7 @@ pub fn is_dcim_unchanged(mount_root: &Path, cached: &ScanIndex) -> bool {
         for file_entry in files.flatten() {
             let fname = file_entry.file_name();
             let fname_str = fname.to_string_lossy();
-            if has_media_ext(&fname_str) {
+            if crate::scanner::is_media_filename(&fname_str) {
                 media_count += 1;
             }
         }
@@ -147,17 +147,6 @@ pub fn is_dcim_unchanged(mount_root: &Path, cached: &ScanIndex) -> bool {
     }
 
     true
-}
-
-fn has_media_ext(filename: &str) -> bool {
-    const EXTS: &[&str] = &[
-        "heic", "heif", "jpg", "jpeg", "png", "dng", "raw", "mov", "mp4", "m4v", "aae", "gif",
-    ];
-    Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| EXTS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

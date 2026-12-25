@@ -136,6 +136,7 @@ fn find_sqlite_on_mount(mount_root: &Path) -> Option<PathBuf> {
 }
 
 fn stage_via_afcclient(udid: Option<&str>, stage_dir: &Path) -> Option<PathBuf> {
+    let udid = udid.filter(|u| !u.is_empty() && *u != "local")?;
     let staged_db = stage_dir.join("Photos.sqlite");
     for remote in [
         "PhotoData/Photos.sqlite",
@@ -144,11 +145,10 @@ fn stage_via_afcclient(udid: Option<&str>, stage_dir: &Path) -> Option<PathBuf> 
     ] {
         let local_name = Path::new(remote).file_name()?.to_str()?;
         let local_target = stage_dir.join(local_name);
-        let mut cmd = Command::new("afcclient");
-        if let Some(u) = udid.filter(|u| !u.is_empty() && *u != "local") {
-            cmd.args(["-u", u]);
-        }
-        let _ = cmd.arg("get").arg(remote).arg(&local_target).output();
+        let _ = Command::new("afcclient")
+            .args(["-u", udid, "get", remote])
+            .arg(&local_target)
+            .output();
     }
 
     if staged_db.is_file() && fs::metadata(&staged_db).is_ok_and(|m| m.len() > 0) {

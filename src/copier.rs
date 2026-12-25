@@ -1,17 +1,26 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use filetime::FileTime;
 use serde::Serialize;
 
-use crate::scanner::MediaItem;
+use crate::device;
+use crate::scanner::{self, MediaItem};
 
 const COPY_BUF_SIZE: usize = 1024 * 1024; // 1 MiB reusable buffer for USB-C / ifuse throughput
+
+pub fn default_dest_dir() -> PathBuf {
+    dirs::picture_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Copyzer")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestLayout {
@@ -26,6 +35,7 @@ pub struct CopyProgress {
     pub skipped_files: usize,
     pub total_files: usize,
     pub copied_bytes: u64,
+    pub skipped_bytes: u64,
     pub total_bytes: u64,
     pub bytes_per_sec: u64,
 }
@@ -91,6 +101,7 @@ where
     let total_files = planned.len();
     let total_bytes: u64 = planned.iter().map(|(_, item)| item.size).sum();
     let mut summary = CopySummary::default();
+    let mut skipped_bytes = 0u64;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let started_at = Instant::now();
@@ -113,12 +124,14 @@ where
         let dest_path = match resolve_safe_dest_path(base_dest, item) {
             DestResolution::SkipExisting => {
                 summary.skipped_files += 1;
+                skipped_bytes = skipped_bytes.saturating_add(item.size);
                 on_progress(CopyProgress {
                     current_file: item.filename.clone(),
                     copied_files: summary.copied_files,
                     skipped_files: summary.skipped_files,
                     total_files,
                     copied_bytes: summary.copied_bytes,
+                    skipped_bytes,
                     total_bytes,
                     bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
                 });
@@ -145,6 +158,7 @@ where
                     skipped_files: skipped_files_so_far,
                     total_files,
                     copied_bytes: current_total,
+                    skipped_bytes,
                     total_bytes,
                     bytes_per_sec: calc_speed(current_total, &started_at),
                 });
@@ -173,6 +187,7 @@ where
             skipped_files: summary.skipped_files,
             total_files,
             copied_bytes: summary.copied_bytes,
+            skipped_bytes,
             total_bytes,
             bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
         });
@@ -269,9 +284,67 @@ fn part_path_for(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn resolve_safe_send_dest(dest_dir: &Path, safe_name: &str, size: u64) -> DestResolution {
+    let base_dest = dest_dir.join(safe_name);
+    match fs::metadata(&base_dest) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() == size {
+                return DestResolution::SkipExisting;
+            }
+        }
+        Err(_) => return DestResolution::WriteTo(base_dest),
+        Ok(_) => {}
+    }
+
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name, ""),
+    };
+
+    for n in 2..=1000u32 {
+        let numbered = dest_dir.join(format!("{stem}_{n}{ext}"));
+        match fs::metadata(&numbered) {
+            Ok(meta) if meta.is_file() && meta.len() == size => {
+                return DestResolution::SkipExisting;
+            }
+            Err(_) => return DestResolution::WriteTo(numbered),
+            Ok(_) => {}
+        }
+    }
+
+    DestResolution::WriteTo(base_dest)
+}
+
 fn copy_single_file<P>(
     item: &MediaItem,
     dest: &Path,
+    buf: &mut [u8],
+    created_dirs: &mut HashSet<PathBuf>,
+    cancel: &AtomicBool,
+    on_chunk: P,
+) -> anyhow::Result<SingleCopyOutcome>
+where
+    P: FnMut(u64),
+{
+    let mtime = Some(FileTime::from_unix_time(item.mtime, 0));
+    copy_file_stream(
+        &item.path,
+        dest,
+        item.size,
+        mtime,
+        buf,
+        created_dirs,
+        cancel,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_file_stream<P>(
+    src: &Path,
+    dest: &Path,
+    expected_size: u64,
+    mtime: Option<FileTime>,
     buf: &mut [u8],
     created_dirs: &mut HashSet<PathBuf>,
     cancel: &AtomicBool,
@@ -280,7 +353,6 @@ fn copy_single_file<P>(
 where
     P: FnMut(u64),
 {
-    let src = &item.path;
     if let Some(parent) = dest.parent() {
         if !created_dirs.contains(parent) {
             fs::create_dir_all(parent).with_context(|| {
@@ -290,7 +362,6 @@ where
         }
     }
 
-    let mtime = FileTime::from_unix_time(item.mtime, 0);
     let part_path = part_path_for(dest);
 
     let result = (|| -> anyhow::Result<SingleCopyOutcome> {
@@ -328,15 +399,36 @@ where
             }
         }
 
-        part_file
-            .sync_data()
-            .with_context(|| format!("failed to sync {}", part_path.display()))?;
+        if total_written != expected_size {
+            bail!(
+                "size mismatch for {}: expected {expected_size} bytes, wrote {total_written} bytes",
+                src.display()
+            );
+        }
+
+        if let Err(err) = part_file.sync_data() {
+            // FUSE/AFC/exFAT mounts may reject fsync with EOPNOTSUPP, EACCES, or EINVAL.
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) && err.raw_os_error() != Some(22)
+            {
+                return Err(err)
+                    .with_context(|| format!("failed to sync {}", part_path.display()));
+            }
+        }
         drop(part_file);
-        filetime::set_file_mtime(&part_path, mtime)
-            .with_context(|| format!("failed to set mtime on {}", part_path.display()))?;
+        if let Some(mt) = mtime {
+            // Best-effort mtime preservation (some FUSE/FAT/exFAT targets disallow utimensat).
+            let _ = filetime::set_file_mtime(&part_path, mt);
+        }
         fs::rename(&part_path, dest).with_context(|| {
             format!("failed to rename {} to {}", part_path.display(), dest.display())
         })?;
+        if let Some(mt) = mtime {
+            // Re-apply after rename in case FUSE/AFC updates mtime during rename.
+            let _ = filetime::set_file_mtime(dest, mt);
+        }
         Ok(SingleCopyOutcome::Copied(total_written))
     })();
 
@@ -345,6 +437,251 @@ where
     }
 
     result
+}
+
+pub fn send_local_files_to_dir<F>(
+    files: &[PathBuf],
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(CopyProgress),
+{
+    let mut entries: Vec<(PathBuf, String, u64, Option<FileTime>)> = Vec::with_capacity(files.len());
+    let mut total_bytes = 0u64;
+    for path in files {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to stat {}", path.display()))?;
+        let raw_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let safe_name = sanitize_name(&raw_name);
+        let size = meta.len();
+        let mtime = Some(FileTime::from_last_modification_time(&meta));
+        total_bytes = total_bytes.saturating_add(size);
+        entries.push((path.clone(), safe_name, size, mtime));
+    }
+
+    let total_files = entries.len();
+    let mut summary = CopySummary::default();
+    let mut skipped_bytes = 0u64;
+    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let started_at = Instant::now();
+
+    let calc_speed = |copied_bytes: u64, start: &Instant| -> u64 {
+        let secs = start.elapsed().as_secs_f64();
+        if secs > 0.001 {
+            (copied_bytes as f64 / secs) as u64
+        } else {
+            copied_bytes
+        }
+    };
+
+    for (src, safe_name, size, mtime) in &entries {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            break;
+        }
+
+        let dest_path = match resolve_safe_send_dest(dest_dir, safe_name, *size) {
+            DestResolution::SkipExisting => {
+                summary.skipped_files += 1;
+                skipped_bytes = skipped_bytes.saturating_add(*size);
+                on_progress(CopyProgress {
+                    current_file: safe_name.clone(),
+                    copied_files: summary.copied_files,
+                    skipped_files: summary.skipped_files,
+                    total_files,
+                    copied_bytes: summary.copied_bytes,
+                    skipped_bytes,
+                    total_bytes,
+                    bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
+                });
+                continue;
+            }
+            DestResolution::WriteTo(path) => path,
+        };
+
+        let base_copied = summary.copied_bytes;
+        let copied_files_so_far = summary.copied_files;
+        let skipped_files_so_far = summary.skipped_files;
+
+        let res = copy_file_stream(
+            src,
+            &dest_path,
+            *size,
+            *mtime,
+            &mut buf,
+            &mut created_dirs,
+            cancel,
+            |in_flight_bytes| {
+                let current_total = base_copied.saturating_add(in_flight_bytes);
+                on_progress(CopyProgress {
+                    current_file: safe_name.clone(),
+                    copied_files: copied_files_so_far,
+                    skipped_files: skipped_files_so_far,
+                    total_files,
+                    copied_bytes: current_total,
+                    skipped_bytes,
+                    total_bytes,
+                    bytes_per_sec: calc_speed(current_total, &started_at),
+                });
+            },
+        );
+
+        match res {
+            Ok(SingleCopyOutcome::Copied(bytes)) => {
+                summary.copied_files += 1;
+                summary.copied_bytes += bytes;
+            }
+            Ok(SingleCopyOutcome::Cancelled) => {
+                summary.cancelled = true;
+                break;
+            }
+            Err(err) => {
+                summary
+                    .failed_files
+                    .push((safe_name.clone(), err.to_string()));
+            }
+        }
+
+        on_progress(CopyProgress {
+            current_file: safe_name.clone(),
+            copied_files: summary.copied_files,
+            skipped_files: summary.skipped_files,
+            total_files,
+            copied_bytes: summary.copied_bytes,
+            skipped_bytes,
+            total_bytes,
+            bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
+        });
+    }
+
+    Ok(summary)
+}
+
+pub fn send_files_to_iphone<F>(
+    udid: Option<&str>,
+    mount_dir_override: Option<&Path>,
+    app_bundle_id: Option<&str>,
+    folder_name: &str,
+    sources: &[PathBuf],
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(CopyProgress),
+{
+    let files = scanner::collect_local_media_files(sources);
+    if files.is_empty() {
+        bail!("No supported media files found in the selected paths");
+    }
+
+    let safe_folder = {
+        let trimmed = folder_name.trim();
+        if trimmed.is_empty() {
+            "Copyzer".to_string()
+        } else {
+            sanitize_name(trimmed)
+        }
+    };
+
+    if let Some(dir) = mount_dir_override {
+        let target_dir = dir.join("Copyzer-Inbox").join(&safe_folder);
+        return send_local_files_to_dir(&files, &target_dir, cancel, on_progress);
+    }
+
+    let udid = udid
+        .filter(|u| !u.is_empty() && *u != "local")
+        .context("No connected iPhone UDID available for sending")?;
+    let bundle_id = app_bundle_id
+        .filter(|b| !b.is_empty())
+        .context("No Files-visible iOS app selected. Install VLC, Chrome, or Documents on your iPhone.")?;
+
+    if device::has_ifuse() {
+        let guard = device::mount_app_documents(udid, bundle_id)?;
+        let target_dir = guard.path().join(&safe_folder);
+        let summary = send_local_files_to_dir(&files, &target_dir, cancel, on_progress);
+        drop(guard);
+        return summary;
+    }
+
+    if device::has_afcclient() {
+        let _ = Command::new("afcclient")
+            .args(["-u", udid, "--documents", bundle_id, "mkdir", &safe_folder])
+            .output();
+
+        let total_files = files.len();
+        let sizes: Vec<u64> = files
+            .iter()
+            .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .collect();
+        let total_bytes: u64 = sizes.iter().sum();
+        let mut summary = CopySummary::default();
+        let started_at = Instant::now();
+
+        for (src, &size) in files.iter().zip(sizes.iter()) {
+            if cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                break;
+            }
+            let raw_name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            let safe_name = sanitize_name(&raw_name);
+            let remote = format!("{safe_folder}/{safe_name}");
+
+            match Command::new("afcclient")
+                .args(["-u", udid, "--documents", bundle_id, "put"])
+                .arg(src)
+                .arg(&remote)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    summary.copied_files += 1;
+                    summary.copied_bytes = summary.copied_bytes.saturating_add(size);
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("exit status {}", out.status)
+                    } else {
+                        stderr
+                    };
+                    summary.failed_files.push((safe_name.clone(), detail));
+                }
+                Err(err) => {
+                    summary
+                        .failed_files
+                        .push((safe_name.clone(), err.to_string()));
+                }
+            }
+
+            let secs = started_at.elapsed().as_secs_f64();
+            let bytes_per_sec = if secs > 0.001 {
+                (summary.copied_bytes as f64 / secs) as u64
+            } else {
+                summary.copied_bytes
+            };
+            on_progress(CopyProgress {
+                current_file: safe_name,
+                copied_files: summary.copied_files,
+                skipped_files: summary.skipped_files,
+                total_files,
+                copied_bytes: summary.copied_bytes,
+                skipped_bytes: 0,
+                total_bytes,
+                bytes_per_sec,
+            });
+        }
+        return Ok(summary);
+    }
+
+    bail!("Neither ifuse nor afcclient is available in PATH")
 }
 
 #[cfg(test)]
@@ -502,6 +839,7 @@ mod tests {
         assert!(!summary.cancelled);
         assert_eq!(progress_events.len(), 1);
         assert_eq!(progress_events[0].skipped_files, 1);
+        assert_eq!(progress_events[0].skipped_bytes, 10);
         // Existing file was not overwritten
         assert_eq!(fs::read(&existing_file).unwrap(), b"abcdefghij");
     }
@@ -622,6 +960,105 @@ mod tests {
         assert_eq!(
             fs::read(dest_dir.path().join("Texodus Inc/IMG_0002.JPG")).unwrap(),
             b"texodus-photo"
+        );
+    }
+
+    #[test]
+    fn send_local_files_copies_skips_disambiguates_and_cancels() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+
+        let p1 = src.path().join("IMG_01.JPG");
+        let p2 = src.path().join("IMG_02.JPG");
+        fs::write(&p1, b"12345").unwrap();
+        fs::write(&p2, b"different-len").unwrap();
+
+        // Pre-populate matching size for IMG_01.JPG and different size for IMG_02.JPG
+        fs::write(dest.path().join("IMG_01.JPG"), b"abcde").unwrap();
+        fs::write(dest.path().join("IMG_02.JPG"), b"old").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary =
+            send_local_files_to_dir(&[p1.clone(), p2.clone()], dest.path(), &cancel, |p| {
+                events.push(p)
+            })
+            .unwrap();
+
+        assert_eq!(summary.skipped_files, 1);
+        assert_eq!(summary.copied_files, 1);
+        assert!(summary.failed_files.is_empty());
+        assert_eq!(events[0].skipped_bytes, 5);
+        assert_eq!(fs::read(dest.path().join("IMG_01.JPG")).unwrap(), b"abcde");
+        assert_eq!(fs::read(dest.path().join("IMG_02.JPG")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(dest.path().join("IMG_02_2.JPG")).unwrap(),
+            b"different-len"
+        );
+
+        let dest2 = TempDir::new().unwrap();
+        let cancel2 = AtomicBool::new(false);
+        let cancelled = send_local_files_to_dir(&[p1, p2], dest2.path(), &cancel2, |_| {
+            cancel2.store(true, Ordering::Relaxed);
+        })
+        .unwrap();
+        assert!(cancelled.cancelled);
+        assert_eq!(cancelled.copied_files, 1);
+        assert!(!has_part_files(dest2.path()));
+    }
+
+    #[test]
+    fn send_files_to_iphone_with_mount_override_copies_recursively() {
+        let src = TempDir::new().unwrap();
+        let mount = TempDir::new().unwrap();
+        let album = src.path().join("Summer");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(album.join("CLIP.MOV"), b"video-bytes").unwrap();
+        fs::write(album.join("ignore.txt"), b"nope").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let summary = send_files_to_iphone(
+            None,
+            Some(mount.path()),
+            None,
+            "My Folder",
+            &[album],
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.copied_files, 1);
+        assert_eq!(
+            fs::read(mount.path().join("Copyzer-Inbox/My Folder/CLIP.MOV")).unwrap(),
+            b"video-bytes"
+        );
+    }
+
+    #[test]
+    fn send_local_files_preserves_exact_bytes_size_and_mtime() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+
+        let original_bytes = b"exact-original-heic-payload-with-exif-bytes";
+        let expected_mtime = 1_690_000_000;
+        let p = src.path().join("IMG_9999.HEIC");
+        fs::write(&p, original_bytes).unwrap();
+        filetime::set_file_mtime(&p, FileTime::from_unix_time(expected_mtime, 0)).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let summary = send_local_files_to_dir(&[p], dest.path(), &cancel, |_| {}).unwrap();
+        assert_eq!(summary.copied_files, 1);
+        assert_eq!(summary.copied_bytes, original_bytes.len() as u64);
+        assert!(summary.failed_files.is_empty());
+
+        let sent = dest.path().join("IMG_9999.HEIC");
+        let meta = fs::metadata(&sent).unwrap();
+        assert_eq!(meta.len(), original_bytes.len() as u64);
+        assert_eq!(fs::read(&sent).unwrap(), original_bytes);
+        assert_eq!(
+            FileTime::from_last_modification_time(&meta).unix_seconds(),
+            expected_mtime
         );
     }
 }
