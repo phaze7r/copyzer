@@ -6,5 +6,6 @@ pub mod device;
 pub mod rtl;
 pub mod scanner;
 pub mod theme;
+pub mod translog;
 pub mod tui;
 pub mod update;

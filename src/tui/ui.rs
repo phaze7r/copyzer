@@ -560,6 +560,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             String::new()
         };
         let spin = spinner_frame(app.anim_tick);
+        let eta_str = format_eta(progress.eta_secs);
         let bytes_str = format!(
             "{} / {}",
             scanner::format_bytes(done_bytes),
@@ -571,7 +572,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             " Copying from iPhone "
         };
         let label = format!(
-            "{spin} {done}/{} files ({bytes_str}){speed_str} · {} · Esc/q Cancel",
+            "{spin} {done}/{} files ({bytes_str}){speed_str} · {eta_str} · {} · Esc/q Cancel",
             progress.total_files,
             crate::rtl::shape_for_terminal(&progress.current_file)
         );
@@ -747,4 +748,13 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
             Constraint::Min(0),
         ])
         .split(vertical[1])[1]
+}
+
+fn format_eta(secs: Option<u64>) -> String {
+    match secs {
+        None => "estimating…".to_string(),
+        Some(s) if s < 60 => format!("~{s} s left"),
+        Some(s) if s < 3600 => format!("~{} min left", s.div_ceil(60)),
+        Some(s) => format!("~{} h {} min left", s / 3600, s % 3600 / 60),
+    }
 }

@@ -148,6 +148,10 @@ Launch the TUI by running `copyzer` (or selecting **Copyzer** from your app laun
 | `?` | Toggle help overlay |
 | `Ctrl+C` / `q` / `Esc` | Cancel active transfer or quit and unmount cleanly |
 
+## Transfer Log
+
+The progress bar shows the estimated time left. Every copy and send is also recorded in `~/.local/state/copyzer/transfers.log`, with the reason for failed files (the first 100 per transfer). An entry with `START` but no `END` means Copyzer was killed or the machine shut down.
+
 ## CLI Usage
 
 ```bash

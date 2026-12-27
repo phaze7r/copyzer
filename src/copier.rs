@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::device;
 use crate::scanner::{self, MediaItem};
+use crate::translog::{self, TransferLog};
 
 const COPY_BUF_SIZE: usize = 1024 * 1024; // 1 MiB reusable buffer for USB-C / ifuse throughput
 
@@ -38,6 +39,8 @@ pub struct CopyProgress {
     pub skipped_bytes: u64,
     pub total_bytes: u64,
     pub bytes_per_sec: u64,
+    /// `None` until there is enough data to estimate.
+    pub eta_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -68,7 +71,7 @@ where
         .iter()
         .map(|&item| (dest_path_for(dest_root, layout, item), item))
         .collect();
-    copy_planned_items(&planned, cancel, on_progress)
+    copy_logged(&planned, dest_root, cancel, on_progress)
 }
 
 pub fn copy_bucketed_items<F>(
@@ -87,13 +90,68 @@ where
             planned.push((dest_path_for(dest_root, &layout, item), item));
         }
     }
-    copy_planned_items(&planned, cancel, on_progress)
+    copy_logged(&planned, dest_root, cancel, on_progress)
+}
+
+fn copy_logged<F>(
+    planned: &[(PathBuf, &MediaItem)],
+    dest_root: &Path,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(CopyProgress),
+{
+    let mut log = TransferLog::open(translog::default_path().as_deref());
+    let bytes: u64 = planned.iter().map(|(_, item)| item.size).sum();
+    log.line(&format!(
+        "START copy {} files, {} -> {}",
+        planned.len(),
+        scanner::format_bytes(bytes),
+        dest_root.display()
+    ));
+    let result = copy_planned_items(planned, cancel, on_progress, &mut log);
+    log_end(&mut log, &result);
+    result
+}
+
+const ETA_WARMUP_SECS: f64 = 3.0;
+
+fn eta_secs(remaining_bytes: u64, bytes_per_sec: u64, elapsed_secs: f64) -> Option<u64> {
+    (elapsed_secs >= ETA_WARMUP_SECS && bytes_per_sec > 0)
+        .then(|| remaining_bytes.div_ceil(bytes_per_sec))
+}
+
+fn log_failure(log: &mut TransferLog, file: &str, position: usize, total: usize, error: &str) {
+    log.fail(&format!("{file} at {position}/{total}: {error}"));
+}
+
+fn log_end(log: &mut TransferLog, result: &anyhow::Result<CopySummary>) {
+    log.line(&match result {
+        Ok(s) => {
+            let state = if s.cancelled {
+                "cancelled"
+            } else if s.failed_files.is_empty() {
+                "complete"
+            } else {
+                "incomplete"
+            };
+            format!(
+                "END {state}: {} done, {} skipped, {} failed",
+                s.copied_files,
+                s.skipped_files,
+                s.failed_files.len()
+            )
+        }
+        Err(err) => format!("END aborted: {err:#}"),
+    });
 }
 
 fn copy_planned_items<F>(
     planned: &[(PathBuf, &MediaItem)],
     cancel: &AtomicBool,
     mut on_progress: F,
+    log: &mut TransferLog,
 ) -> anyhow::Result<CopySummary>
 where
     F: FnMut(CopyProgress),
@@ -102,6 +160,7 @@ where
     let total_bytes: u64 = planned.iter().map(|(_, item)| item.size).sum();
     let mut summary = CopySummary::default();
     let mut skipped_bytes = 0u64;
+    let mut failed_bytes = 0u64;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let started_at = Instant::now();
@@ -134,6 +193,11 @@ where
                     skipped_bytes,
                     total_bytes,
                     bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
+                    eta_secs: eta_secs(
+                        total_bytes.saturating_sub(summary.copied_bytes + skipped_bytes + failed_bytes),
+                        calc_speed(summary.copied_bytes, &started_at),
+                        started_at.elapsed().as_secs_f64(),
+                    ),
                 });
                 continue;
             }
@@ -161,6 +225,11 @@ where
                     skipped_bytes,
                     total_bytes,
                     bytes_per_sec: calc_speed(current_total, &started_at),
+                    eta_secs: eta_secs(
+                        total_bytes.saturating_sub(current_total + skipped_bytes + failed_bytes),
+                        calc_speed(current_total, &started_at),
+                        started_at.elapsed().as_secs_f64(),
+                    ),
                 });
             },
         );
@@ -175,9 +244,12 @@ where
                 break;
             }
             Err(err) => {
-                summary
-                    .failed_files
-                    .push((item.filename.clone(), err.to_string()));
+                // `{:#}` keeps the OS error behind the context message.
+                let error = format!("{err:#}");
+                let position = summary.copied_files + summary.skipped_files + summary.failed_files.len() + 1;
+                log_failure(log, &item.filename, position, total_files, &error);
+                failed_bytes = failed_bytes.saturating_add(item.size);
+                summary.failed_files.push((item.filename.clone(), error));
             }
         }
 
@@ -190,6 +262,11 @@ where
             skipped_bytes,
             total_bytes,
             bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
+            eta_secs: eta_secs(
+                total_bytes.saturating_sub(summary.copied_bytes + skipped_bytes + failed_bytes),
+                calc_speed(summary.copied_bytes, &started_at),
+                started_at.elapsed().as_secs_f64(),
+            ),
         });
     }
 
@@ -443,7 +520,20 @@ pub fn send_local_files_to_dir<F>(
     files: &[PathBuf],
     dest_dir: &Path,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(CopyProgress),
+{
+    send_to_dir(files, dest_dir, cancel, on_progress, &mut TransferLog::open(None))
+}
+
+fn send_to_dir<F>(
+    files: &[PathBuf],
+    dest_dir: &Path,
+    cancel: &AtomicBool,
     mut on_progress: F,
+    log: &mut TransferLog,
 ) -> anyhow::Result<CopySummary>
 where
     F: FnMut(CopyProgress),
@@ -467,6 +557,7 @@ where
     let total_files = entries.len();
     let mut summary = CopySummary::default();
     let mut skipped_bytes = 0u64;
+    let mut failed_bytes = 0u64;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let started_at = Instant::now();
@@ -499,6 +590,11 @@ where
                     skipped_bytes,
                     total_bytes,
                     bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
+                    eta_secs: eta_secs(
+                        total_bytes.saturating_sub(summary.copied_bytes + skipped_bytes + failed_bytes),
+                        calc_speed(summary.copied_bytes, &started_at),
+                        started_at.elapsed().as_secs_f64(),
+                    ),
                 });
                 continue;
             }
@@ -528,6 +624,11 @@ where
                     skipped_bytes,
                     total_bytes,
                     bytes_per_sec: calc_speed(current_total, &started_at),
+                    eta_secs: eta_secs(
+                        total_bytes.saturating_sub(current_total + skipped_bytes + failed_bytes),
+                        calc_speed(current_total, &started_at),
+                        started_at.elapsed().as_secs_f64(),
+                    ),
                 });
             },
         );
@@ -542,9 +643,11 @@ where
                 break;
             }
             Err(err) => {
-                summary
-                    .failed_files
-                    .push((safe_name.clone(), err.to_string()));
+                let error = format!("{err:#}");
+                let position = summary.copied_files + summary.skipped_files + summary.failed_files.len() + 1;
+                log_failure(log, safe_name, position, total_files, &error);
+                failed_bytes = failed_bytes.saturating_add(*size);
+                summary.failed_files.push((safe_name.clone(), error));
             }
         }
 
@@ -557,6 +660,11 @@ where
             skipped_bytes,
             total_bytes,
             bytes_per_sec: calc_speed(summary.copied_bytes, &started_at),
+            eta_secs: eta_secs(
+                total_bytes.saturating_sub(summary.copied_bytes + skipped_bytes + failed_bytes),
+                calc_speed(summary.copied_bytes, &started_at),
+                started_at.elapsed().as_secs_f64(),
+            ),
         });
     }
 
@@ -570,7 +678,41 @@ pub fn send_files_to_iphone<F>(
     folder_name: &str,
     sources: &[PathBuf],
     cancel: &AtomicBool,
+    on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(CopyProgress),
+{
+    let mut log = TransferLog::open(translog::default_path().as_deref());
+    log.line(&format!(
+        "START send {} selected -> {}/{folder_name}",
+        sources.len(),
+        app_bundle_id.unwrap_or("mount")
+    ));
+    let result = send_to_iphone(
+        udid,
+        mount_dir_override,
+        app_bundle_id,
+        folder_name,
+        sources,
+        cancel,
+        on_progress,
+        &mut log,
+    );
+    log_end(&mut log, &result);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_to_iphone<F>(
+    udid: Option<&str>,
+    mount_dir_override: Option<&Path>,
+    app_bundle_id: Option<&str>,
+    folder_name: &str,
+    sources: &[PathBuf],
+    cancel: &AtomicBool,
     mut on_progress: F,
+    log: &mut TransferLog,
 ) -> anyhow::Result<CopySummary>
 where
     F: FnMut(CopyProgress),
@@ -591,7 +733,7 @@ where
 
     if let Some(dir) = mount_dir_override {
         let target_dir = dir.join("Copyzer-Inbox").join(&safe_folder);
-        return send_local_files_to_dir(&files, &target_dir, cancel, on_progress);
+        return send_to_dir(&files, &target_dir, cancel, on_progress, log);
     }
 
     let udid = udid
@@ -604,7 +746,7 @@ where
     if device::has_ifuse() {
         let guard = device::mount_app_documents(udid, bundle_id)?;
         let target_dir = guard.path().join(&safe_folder);
-        let summary = send_local_files_to_dir(&files, &target_dir, cancel, on_progress);
+        let summary = send_to_dir(&files, &target_dir, cancel, on_progress, log);
         drop(guard);
         return summary;
     }
@@ -622,6 +764,7 @@ where
         let total_bytes: u64 = sizes.iter().sum();
         let mut summary = CopySummary::default();
         let started_at = Instant::now();
+        let mut failed_bytes = 0u64;
 
         for (src, &size) in files.iter().zip(sizes.iter()) {
             if cancel.load(Ordering::Relaxed) {
@@ -652,12 +795,16 @@ where
                     } else {
                         stderr
                     };
+                    let position = summary.copied_files + summary.failed_files.len() + 1;
+                    log_failure(log, &safe_name, position, total_files, &detail);
+                    failed_bytes = failed_bytes.saturating_add(size);
                     summary.failed_files.push((safe_name.clone(), detail));
                 }
                 Err(err) => {
-                    summary
-                        .failed_files
-                        .push((safe_name.clone(), err.to_string()));
+                    let position = summary.copied_files + summary.failed_files.len() + 1;
+                    log_failure(log, &safe_name, position, total_files, &err.to_string());
+                    failed_bytes = failed_bytes.saturating_add(size);
+                    summary.failed_files.push((safe_name.clone(), err.to_string()));
                 }
             }
 
@@ -676,6 +823,11 @@ where
                 skipped_bytes: 0,
                 total_bytes,
                 bytes_per_sec,
+                eta_secs: eta_secs(
+                    total_bytes.saturating_sub(summary.copied_bytes + failed_bytes),
+                    bytes_per_sec,
+                    secs,
+                ),
             });
         }
         return Ok(summary);
@@ -687,6 +839,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eta_waits_for_data_then_counts_down() {
+        assert_eq!(eta_secs(1000, 100, 1.0), None);
+        assert_eq!(eta_secs(1000, 0, 10.0), None);
+        assert_eq!(eta_secs(1001, 100, 10.0), Some(11));
+        assert_eq!(eta_secs(0, 100, 10.0), Some(0));
+    }
+
+    #[test]
+    fn log_records_failure_cause_and_incomplete_end() {
+        let tmp = TempDir::new().unwrap();
+        let mut item = make_source_file(tmp.path(), "IMG_1.JPG", b"abc", 0, 2025, 1);
+        item.path = tmp.path().join("unplugged.JPG");
+        let path = tmp.path().join("t.log");
+        let mut log = TransferLog::open(Some(&path));
+        let planned = [(tmp.path().join("out/IMG_1.JPG"), &item)];
+        let result = copy_planned_items(&planned, &AtomicBool::new(false), |_| {}, &mut log);
+        log_end(&mut log, &result);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("FAIL IMG_1.JPG at 1/1:"), "{text}");
+        assert!(text.contains("os error 2"), "{text}");
+        assert!(text.contains("END incomplete: 0 done, 0 skipped, 1 failed"), "{text}");
+    }
     use std::io::Write;
     use tempfile::TempDir;
     use walkdir::WalkDir;

@@ -3,6 +3,7 @@ use crate::{
     copier::{self, DestLayout},
     device::{self, DeviceStatus, MountGuard},
     scanner::{self, Bucket, MediaItem, ScanIndex},
+    translog,
 };
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -269,6 +270,9 @@ fn run_copy(mount_dir: Option<PathBuf>, dest: PathBuf, args: CopyArgs) -> Result
     let cancel = AtomicBool::new(false);
 
     let summary = copier::copy_items(&selected, &dest, &layout, &cancel, |_| {})?;
+    if !summary.failed_files.is_empty() {
+        print_log_hint();
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -288,6 +292,13 @@ fn run_copy(mount_dir: Option<PathBuf>, dest: PathBuf, args: CopyArgs) -> Result
     }
 
     Ok(())
+}
+
+/// Goes to stderr so `--json` output stays valid.
+fn print_log_hint() {
+    if let Some(path) = translog::default_path() {
+        eprintln!("Transfer log: {}", path.display());
+    }
 }
 
 fn select_item_indices(index: &ScanIndex, albums: &[Bucket], args: &CopyArgs) -> Vec<usize> {
@@ -450,7 +461,11 @@ fn run_send(
         &paths,
         &cancel,
         |_| {},
-    )?;
+    )
+    .inspect_err(|_| print_log_hint())?;
+    if !summary.failed_files.is_empty() {
+        print_log_hint();
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
