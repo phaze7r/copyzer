@@ -7,7 +7,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/release-v0.3.1-2563EB?style=flat-square" alt="Release v0.3.1" /></a>
+    <a href="https://github.com/phaze7r/copyzer/releases/tag/v0.3.2"><img src="https://img.shields.io/badge/release-v0.3.2-2563EB?style=flat-square" alt="Release v0.3.2" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square" alt="MIT License" /></a>
     <a href="https://phaze7r.github.io/copyzer/"><img src="https://img.shields.io/badge/site-GitHub_Pages-0F172A?style=flat-square" alt="Website" /></a>
     <a href="https://texodus.tech"><img src="https://img.shields.io/badge/brand-texodus.tech-1E293B?style=flat-square" alt="Texodus" /></a>
@@ -20,9 +20,15 @@
 
 ## Interface
 
-| Years & Months View | Albums, Help & Live Copy Progress | Send to iPhone (`v0.3.1`) |
+| Years & Months View | Albums, Help & Live Copy Progress | Send to iPhone (`v0.3.2`) |
 | :---: | :---: | :---: |
 | ![Copyzer Years and Months TUI](docs/assets/tui-main.png) | ![Copyzer Albums and Progress TUI](docs/assets/tui-progress.png) | ![Copyzer Send to iPhone TUI](docs/assets/tui-send.jpg) |
+
+## What's New in v0.3.2 (Logfix)
+
+- **Time left** on the progress bar while copying or sending.
+- **Transfer log** at `~/.local/state/copyzer/transfers.log`, with the reason for failed files.
+- **Failed transfers** now say "Incomplete" instead of "Done".
 
 ## What's New in v0.3.1
 
@@ -104,7 +110,7 @@ sudo pacman -Syy && sudo pacman -S copyzer  # Update copyzer alone
 
 ### Option 2: Universal Linux & macOS (`install.sh` / Prebuilt Release)
 
-Download and install the `v0.3.1` release binary:
+Download and install the `v0.3.2` release binary:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/phaze7r/copyzer/main/install.sh | bash
@@ -114,12 +120,12 @@ Pass `--user` (or run without root) to install into `~/.local/bin` instead of `/
 
 ### Option 3: Windows (`x86_64` Prebuilt ZIP)
 
-Download `copyzer-v0.3.1-windows-x86_64.zip` from the [v0.3.1 Releases page](https://github.com/phaze7r/copyzer/releases/tag/v0.3.1), extract `copyzer.exe`, and run it in Windows Terminal or PowerShell.
+Download `copyzer-v0.3.2-windows-x86_64.zip` from the [v0.3.2 Releases page](https://github.com/phaze7r/copyzer/releases/tag/v0.3.2), extract `copyzer.exe`, and run it in Windows Terminal or PowerShell.
 
 ### Option 4: Cargo
 
 ```bash
-cargo install --git https://github.com/phaze7r/copyzer --tag v0.3.1
+cargo install --git https://github.com/phaze7r/copyzer --tag v0.3.2
 ```
 
 ## Connecting Your iPhone (Important)
@@ -147,6 +153,10 @@ Launch the TUI by running `copyzer` (or selecting **Copyzer** from your app laun
 | `Enter` / `c` / `s` | Start copy or send |
 | `?` | Toggle help overlay |
 | `Ctrl+C` / `q` / `Esc` | Cancel active transfer or quit and unmount cleanly |
+
+## Transfer Log
+
+The progress bar shows the estimated time left. Every copy and send is also recorded in `~/.local/state/copyzer/transfers.log`, with the reason for failed files (the first 100 per transfer). An entry with `START` but no `END` means Copyzer was killed or the machine shut down.
 
 ## CLI Usage
 

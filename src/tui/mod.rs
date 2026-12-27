@@ -16,7 +16,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
 use ratatui::Terminal;
 
-use crate::{albums, copier, device, scanner, theme};
+use crate::{albums, copier, device, scanner, theme, translog};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
@@ -643,6 +643,7 @@ impl AppState {
             skipped_bytes: 0,
             total_bytes,
             bytes_per_sec: 0,
+            eta_secs: None,
         });
         self.copy_rx = Some(rx);
         self.status_msg = format!(
@@ -722,6 +723,7 @@ impl AppState {
             skipped_bytes: 0,
             total_bytes: 0,
             bytes_per_sec: 0,
+            eta_secs: None,
         });
         self.copy_rx = Some(rx);
         self.status_msg = format!(
@@ -772,6 +774,9 @@ impl AppState {
                 Ok(summary) => {
                     let is_send = direction == TransferDirection::SendToIphone;
                     let mut status = format_copy_summary(&summary, is_send);
+                    if !summary.failed_files.is_empty() {
+                        status.push_str(&log_hint());
+                    }
                     if is_send && !summary.cancelled {
                         if let Some(app) = self.active_shared_app() {
                             status.push_str(&format!(
@@ -786,7 +791,18 @@ impl AppState {
                             device::DeviceStatus::Connected(info) => info.display_label(),
                             _ => "iPhone".to_string(),
                         };
-                        if is_send {
+                        let failed = summary.failed_files.len();
+                        if failed > 0 {
+                            let verb = if is_send { "Send" } else { "Copy" };
+                            device::notify_desktop(
+                                &format!("{verb} Incomplete — {phone_label}"),
+                                &format!(
+                                    "{failed} files failed, {} done{}",
+                                    summary.copied_files,
+                                    log_hint()
+                                ),
+                            );
+                        } else if is_send {
                             let app_name = self
                                 .active_shared_app()
                                 .map(|a| a.display_name.as_str())
@@ -819,7 +835,7 @@ impl AppState {
                     } else {
                         "Copy"
                     };
-                    self.status_msg = format!("{verb} failed: {err}");
+                    self.status_msg = format!("{verb} failed: {err}{}", log_hint());
                 }
             }
         }
@@ -1210,13 +1226,26 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
+fn log_hint() -> String {
+    translog::default_path()
+        .map(|p| format!(" · {}", AppState::display_path(&p)))
+        .unwrap_or_default()
+}
+
 fn format_copy_summary(summary: &copier::CopySummary, is_send: bool) -> String {
     let prefix = if summary.cancelled {
         "Cancelled"
+    } else if !summary.failed_files.is_empty() {
+        "Incomplete"
     } else {
         "Done"
     };
     let verb = if is_send { "sent" } else { "copied" };
+    // Short, so the log path after it still fits an 80-column footer.
+    if !summary.failed_files.is_empty() {
+        let failed = summary.failed_files.len();
+        return format!("{prefix}: {failed} failed, {} {verb}", summary.copied_files);
+    }
     let mut msg = format!(
         "{prefix}: {} {verb} ({})",
         summary.copied_files,
@@ -1224,9 +1253,6 @@ fn format_copy_summary(summary: &copier::CopySummary, is_send: bool) -> String {
     );
     if summary.skipped_files > 0 {
         msg.push_str(&format!(", {} skipped", summary.skipped_files));
-    }
-    if !summary.failed_files.is_empty() {
-        msg.push_str(&format!(", {} failed", summary.failed_files.len()));
     }
     msg
 }
